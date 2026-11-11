@@ -98,3 +98,9 @@ def process(data_dir: Path, out_dir: Path) -> None:
     pd.DataFrame(summary).to_csv(out_dir / "alpha.tsv", sep="\t", index=False)
     pd.concat(per_channel).to_csv(out_dir / "alpha_by_channel.tsv", sep="\t", index=False)
     print(f"\nwrote alpha.tsv ({len(summary)} recordings) and alpha_by_channel.tsv")
+
+import p1
+
+def process(data_dir, out_dir):
+    p1.process(data_dir, out_dir)
+
