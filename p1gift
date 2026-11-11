@@ -1,0 +1,107 @@
+"""
+Hackathon Pipeline: Multimodal Guilt Feature Extraction
+Extracts GSR (sweat) reactivity and EEG Frontal Alpha Power for guilt trials.
+"""
+
+import sys
+import numpy as np
+import pandas as pd
+from pathlib import Path
+import mne
+from scipy.integrate import trapezoid
+
+# The platform uploads of repo; this imports the provided BDF loader
+sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
+from bdf_loader import load_bdf
+
+TRIAL_S = 10.0
+BASELINE_S = 2.0
+
+def process(data_dir: Path, out_dir: Path) -> None:
+    # 1. Load the master labels table
+    labels_path = data_dir / "labels_train.csv"
+    labels = pd.read_csv(labels_path, na_values=["TESTSUBJECT"])
+    
+    # 2. Filter for trials where the final validated emotion is 'guilt'
+    guilt_labels = labels[labels["final_emotion_label"] == "guilt"].copy()
+    
+    # Restrict to a few participants to test the pipeline (remove [:3] to run on everyone)
+    participants = guilt_labels["participant_id"].unique()[:3] 
+    
+    all_results = []
+    
+    for p_id in participants:
+        print(f"Processing {p_id}...")
+        p_guilt = guilt_labels[guilt_labels["participant_id"] == p_id]
+        
+        # Group by recording day to minimize heavy BDF loading
+        for day, day_df in p_guilt.groupby("day"):
+            bdf_path = data_dir / "CURATED" / p_id / f"{p_id}_day-{int(day)}_task-emotion-video_multimodal.bdf"
+            
+            if not bdf_path.exists():
+                continue
+                
+            # Load the 100MB+ recording
+            raw, data_df, channels = load_bdf(bdf_path)
+            fs = float(raw.info["sfreq"])
+            
+            eeg_cols = channels.loc[channels["mne_type"] == "eeg", "bdf_label"].tolist()
+            gsr_col = channels.loc[channels["modality"].str.lower() == "gsr", "bdf_label"].iloc[0]
+            
+            # Extract marker timing from BDF annotations
+            events = pd.DataFrame({
+                "time": raw.annotations.onset - raw.first_time,
+                "code": pd.to_numeric(raw.annotations.description, errors="coerce")
+            })
+            
+            for _, trial in day_df.iterrows():
+                marker = trial["start_marker"]
+                event_match = events[events["code"] == marker]
+                
+                if event_match.empty:
+                    continue
+                    
+                start_s = event_match.iloc[0]["time"]
+                
+                # Define sample indices for the baseline and the 10-second video trial
+                base_start = max(0, int((start_s - BASELINE_S) * fs))
+                trial_start = int(start_s * fs)
+                trial_end = int((start_s + TRIAL_S) * fs)
+                
+                # 3. Extract GSR (Sweat) Features
+                gsr_data = data_df[gsr_col].to_numpy()
+                gsr_baseline = np.nanmean(gsr_data[base_start:trial_start])
+                gsr_response = gsr_data[trial_start:trial_end] - gsr_baseline
+                gsr_max = np.nanmax(gsr_response)
+                
+                # 4. Extract EEG Frontal Alpha Power
+                # MNE requires Volts, not microvolts
+                eeg_volts = data_df[eeg_cols].iloc[trial_start:trial_end].to_numpy().T * 1e-6 
+                eeg_info = mne.create_info(eeg_cols, fs, "eeg")
+                eeg_raw = mne.io.RawArray(eeg_volts, eeg_info, verbose="ERROR")
+                
+                window = int(2 * fs)
+                spectrum = eeg_raw.compute_psd(method="welch", fmin=8.0, fmax=12.0, 
+                                               n_fft=window, n_overlap=window//2, verbose=False)
+                psd, freqs = spectrum.get_data(return_freqs=True)
+                alpha_power = trapezoid(psd * 1e12, x=freqs, axis=1) # Convert to uV^2
+                
+                # Isolate frontal and fronto-central electrodes
+                frontal_idx = [i for i, ch in enumerate(eeg_cols) if ch.startswith(('F', 'FC'))]
+                mean_frontal_alpha = np.mean(alpha_power[frontal_idx])
+                
+                # 5. Append Trial Data
+                all_results.append({
+                    "participant": p_id,
+                    "day": day,
+                    "video": trial["video"],
+                    "valence": trial["rating_valence"],
+                    "arousal": trial["rating_arousal"],
+                    "gsr_max_increase_uS": gsr_max,
+                    "frontal_alpha_uV2": mean_frontal_alpha
+                })
+                
+    # Save the aggregated results to the output directory
+    final_df = pd.DataFrame(all_results)
+    final_df.to_csv(out_dir / "guilt_multimodal_features.csv", index=False)
+    print(f"Saved {len(final_df)} guilt trials to guilt_multimodal_features.csv")
