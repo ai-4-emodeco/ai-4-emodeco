@@ -103,4 +103,22 @@ import p1gift
 
 def process(data_dir, out_dir):
     p1gift.process(data_dir, out_dir)
-
+# Save to the required output directory
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "guilt_multimodal_features.csv"
+    final_df = pd.DataFrame(all_results)
+    final_df.to_csv(out_file, index=False)
+    
+    # ─── PRINT RESULTS DIRECTLY TO GITHUB LOGS ───
+    print("\n" + "="*50)
+    print("SUCCESS! HERE IS A PREVIEW OF YOUR EXTRACTED FEATURES:")
+    print("="*50)
+    print(f"Total processed trials: {len(final_df)}")
+    print(final_df.head(15).to_string())
+    
+    print("\n" + "="*50)
+    print("SUMMARY STATISTICS BY GUILT CATEGORY:")
+    print("="*50)
+    summary = final_df.groupby("guilt_category")[["gsr_max_increase_uS", "frontal_alpha_uV2"]].mean()
+    print(summary.to_string())
+    print("="*50)
