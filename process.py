@@ -1,22 +1,5 @@
 """
-Multimodal Guilt Analysis v4 (Cloud GPU & Local Ready): EEG + GSR, Trial-Level, Subject-Independent
-
-Upgrades over v3:
-1. Cloud-GPU CLI & Pipeline Entrypoint (`process.py --data ./data --out ./out`) + headless PNG figure exports.
-2. Signal Hygiene Fix: Applies 50 Hz power-line notch + 1-45 Hz bandpass + MAD bad-channel rejection BEFORE
-   Common Average Reference (CAR) so DC offsets / mains noise do not bleed across channels.
-3. Optional-Feature NaN Fix: Separates `eeg_faa_alpha` from core complete-case filtering so participants
-   without F3/F4/AF3/AF4/F7/F8 channels are never silently dropped.
-4. Trial-Level Temporal Trajectory: Adds late-vs-early (5-10s minus 0-5s) EEG band power shift features
-   while maintaining strictly 1 row per trial (zero pseudo-replication).
-5. Cohort & Clip Metadata Integration: Joins `videos/videos.csv` (for clip duration & theme) and
-   `participants_train.csv` (cohort, age, gender demographics) when present.
-6. Direct EEG-GSR Cross-Modal Coupling: Computes participant-clustered Spearman correlations + BH-FDR
-   between autonomic sweat responses and cortical EEG bands (`eeg_gsr_cross_modal_coupling.csv`).
-7. Model Interpretability & Task D: Extracts standardized LogReg weights & RandomForest importances
-   (`model_feature_importances.csv`) and adds Task D (any felt guilt in Q1 or Q2 vs. no guilt).
-8. Exports verified `participant_id, day, start_marker` lookup tables (`participant_markers_only.csv`
-   and `participant_trials_verified_table.csv`).
+Multimodal Guilt Analysis v4 (Cloud GPU Optimized): EEG + GSR, Trial-Level, Subject-Independent
 """
 
 import argparse
@@ -48,7 +31,6 @@ from sklearn.svm import SVC
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-# Official hackathon BDF loader
 for _candidate in [Path(__file__).resolve().parent / "starting_notebooks", Path(__file__).resolve().parent]:
     if _candidate.exists():
         sys.path.insert(0, str(_candidate))
@@ -60,23 +42,22 @@ except ImportError:
 _trapz = getattr(np, "trapezoid", None) or np.trapz
 
 # ------------------------------- configuration -------------------------------
-TRIAL_MIN_S = 10.0        # minimum video duration
-ANALYSIS_S = 10.0         # analysed window from video onset
-BASELINE_S = 2.0          # pre-onset baseline for GSR
+TRIAL_MIN_S = 10.0
+ANALYSIS_S = 10.0
+BASELINE_S = 2.0
 EEG_WINDOW_S = 2.0
 EEG_OVERLAP = 0.5
-FILTER_PAD_S = 2.0        # context either side of the trial to reduce filter edge effects
-EEG_SCALE_TO_V = 1e-6     # loader returns microvolts
-EEG_PTP_REJECT_V = 200e-6 # reject window if >25% of channels exceed this peak-to-peak range
+FILTER_PAD_S = 2.0
+EEG_SCALE_TO_V = 1e-6
+EEG_PTP_REJECT_V = 200e-6
 EEG_MIN_VALID_WINDOWS = 3
 SCR_MIN_PROMINENCE_uS = 0.05
-NOTCH_FREQ_HZ = 50.0      # European 50 Hz mains power-line frequency (HABS / Orsay)
-SCOPE = "all"             # "all" = every labelled trial >= 10 s; "guilt_relevant" = guilt-only subset
-FORCE_RECOMPUTE = True
+NOTCH_FREQ_HZ = 50.0
+SCOPE = "balanced"  # 100% of guilt trials + up to 6 matched non-guilt controls/person
+MAX_NON_GUILT_PER_PARTICIPANT = 6
 SEED = 42
 
-# Full publication-grade benchmark budget
-BENCH_KW = dict(n_repeats=5, n_perm=100, n_boot=1000)
+BENCH_KW = dict(n_repeats=5, n_perm=50, n_boot=1000)
 
 BANDS = {
     "delta": (1.0, 4.0),
@@ -85,7 +66,6 @@ BANDS = {
     "beta": (13.0, 30.0),
     "gamma": (30.0, 45.0),
 }
-EEG_METRICS = ["power", "entropy", "activity", "mobility", "complexity"]
 GSR_FEATURES = [
     "gsr_max_increase_uS",
     "gsr_tonic_mean_uS",
@@ -105,12 +85,7 @@ KEYS = ["participant_id", "day", "start_marker"]
 REQUIRED_LABEL_COLS = KEYS + ["default_emotion_label", "final_emotion_label", "secondary_emotions"]
 
 
-# ==============================================================================
-# 1. LABELS, METADATA JOINS, GUILT CONDITIONS & SAMPLE SUMMARY
-# ==============================================================================
-
 def parse_secondary(value):
-    """'sadness, guilt' -> ['sadness', 'guilt']; NaN/None/'' -> []."""
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return []
     s = str(value).strip()
@@ -134,7 +109,6 @@ def add_guilt_flags(labels: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFrame:
-    """Load all labelled trials >= min_duration, joining clip & participant metadata if available."""
     data_dir = Path(data_dir)
     path = data_dir / "labels_train.csv"
     if not path.exists():
@@ -145,13 +119,11 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
     if missing:
         raise KeyError(f"labels_train.csv is missing columns: {missing}")
 
-    # Drop held-out TESTSUBJECT rows lacking emotion labels
     labels = labels.dropna(subset=KEYS + ["final_emotion_label"]).copy()
     labels["day"] = pd.to_numeric(labels["day"]).astype(int)
     labels["start_marker"] = pd.to_numeric(labels["start_marker"])
     labels = add_guilt_flags(labels)
 
-    # Join videos/videos.csv if available for clip duration & theme
     videos_path = data_dir / "videos" / "videos.csv"
     if videos_path.exists() and "video" in labels.columns:
         vmeta = pd.read_csv(videos_path)
@@ -162,7 +134,6 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
             if "video_theme" not in labels.columns and "video_theme" in vmeta.columns:
                 labels["video_theme"] = labels["video"].map(vmeta["video_theme"])
 
-    # Join participants_train.csv if available for cohort, age, gender
     part_path = data_dir / "participants_train.csv"
     if part_path.exists():
         pmeta = pd.read_csv(part_path, na_values=["TESTSUBJECT"])
@@ -172,15 +143,9 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
             labels = labels.merge(pmeta, on="participant_id", how="left")
 
     if "duration" in labels.columns:
-        n0 = len(labels)
         labels = labels[labels["duration"] >= min_duration].copy()
-        print(f"Duration filter (>= {min_duration}s): kept {len(labels)}/{n0} trials")
-    else:
-        print("Note: no 'duration' column in labels; enforcing 10s length during BDF extraction.")
 
-    dup = labels.duplicated(KEYS).sum()
-    if dup:
-        print(f"WARNING: {dup} duplicated (participant_id, day, start_marker) rows; keeping first.")
+    if labels.duplicated(KEYS).any():
         labels = labels.drop_duplicates(KEYS)
 
     return labels.sort_values(KEYS).reset_index(drop=True)
@@ -233,48 +198,20 @@ def distribution_summary(trials: pd.DataFrame) -> dict:
         )
     disc = pd.Series(disc, dtype=float)
 
-    ct = pd.crosstab(
-        t["part_of_guilt_block"],
-        t["guilt_primary"],
-        rownames=["intended guilt block"],
-        colnames=["felt primary guilt"],
-    )
+    ct = pd.crosstab(t["part_of_guilt_block"], t["guilt_primary"])
     phi = np.nan
     if ct.shape == (2, 2):
         a, b, c, d = ct.iloc[0, 0], ct.iloc[0, 1], ct.iloc[1, 0], ct.iloc[1, 1]
         den = np.sqrt((a + b) * (c + d) * (a + c) * (b + d))
         phi = (a * d - b * c) / den if den else np.nan
 
-    per_video = None
-    if "video" in t.columns and nb:
-        per_video = (
-            block.groupby("video")["guilt_primary"]
-            .agg(n="count", pct_felt=lambda s: 100 * s.mean())
-            .sort_values("pct_felt", ascending=False)
-        )
-
-    return dict(
-        overview=overview,
-        conditions=cond,
-        discrepancy=disc,
-        contingency=ct,
-        phi_intended_vs_felt=phi,
-        per_video=per_video,
-    )
+    return dict(overview=overview, conditions=cond, discrepancy=disc, contingency=ct, phi_intended_vs_felt=phi)
 
 
 def build_participant_trial_table(trials: pd.DataFrame, out_dir: Path):
     meta_cols = [
-        "video",
-        "video_theme",
-        "duration",
-        "cohort",
-        "age",
-        "gender",
-        "sex",
-        "default_emotion_label",
-        "final_emotion_label",
-        "secondary_emotions",
+        "video", "video_theme", "duration", "cohort", "age", "gender", "sex",
+        "default_emotion_label", "final_emotion_label", "secondary_emotions",
     ]
     cols = [c for c in KEYS + meta_cols + FLAGS + ["rating_valence", "rating_arousal"] if c in trials.columns]
     table = trials[cols].sort_values(KEYS).reset_index(drop=True)
@@ -295,32 +232,23 @@ def build_participant_trial_table(trials: pd.DataFrame, out_dir: Path):
     return table, summary
 
 
-# ==============================================================================
-# 2. SIGNAL PREPROCESSING & FEATURE EXTRACTION (EEG + GSR)
-# ==============================================================================
-
 def make_sos(fs, lo, hi, order=4):
-    if hi >= fs / 2:
-        raise ValueError(f"Band {lo}-{hi} Hz needs fs > {2 * hi} Hz (got {fs}).")
     return butter(order, [lo, hi], btype="band", fs=fs, output="sos")
 
 
 def apply_notch_sos(seg: np.ndarray, fs: float, freq: float = NOTCH_FREQ_HZ, q: float = 30.0) -> np.ndarray:
-    """Zero-phase notch filter for 50 Hz mains (and 100 Hz harmonic if below Nyquist)."""
     out = seg
     for f0 in (freq, 2.0 * freq):
         if f0 < (fs / 2.0) - 2.0:
             b, a = iirnotch(w0=f0, Q=q, fs=fs)
-            sos = tf2sos(b, a)
-            out = sosfiltfilt(sos, out, axis=-1)
+            out = sosfiltfilt(tf2sos(b, a), out, axis=-1)
     return out
 
 
 def hjorth(x):
-    """Hjorth activity, mobility, complexity along the last axis (vectorised over channels)."""
     dx = np.diff(x, axis=-1)
     ddx = np.diff(dx, axis=-1)
-    v0, v1, v2 = np.var(x, -1), np.var(dx, -1), np.var(ddx, -1)
+    v0, v1, v2 = np.var(x, axis=-1), np.var(dx, axis=-1), np.var(ddx, axis=-1)
     with np.errstate(divide="ignore", invalid="ignore"):
         mob = np.where(v0 > 0, np.sqrt(v1 / v0), np.nan)
         comp = np.where((v1 > 0) & (mob > 0), np.sqrt(v2 / v1) / mob, np.nan)
@@ -336,36 +264,30 @@ def _find_asym_pair(names):
 
 
 def eeg_trial_features(eeg, fs, trial_start, trial_end, eeg_names=None):
-    """
-    eeg: (n_ch, n_samples) in volts.
-    Order of operations:
-      1. Linear detrend + 50 Hz notch + 1-45 Hz broadband filter BEFORE CAR
-      2. MAD bad-channel rejection + Common Average Reference (CAR)
-      3. Zero-phase band-pass per frequency band
-      4. 2 s windows (50% overlap) with peak-to-peak artifact rejection
-      5. Trial-level mean + late-vs-early temporal shift (1 row per trial)
-    """
     n = eeg.shape[1]
     pad = int(FILTER_PAD_S * fs)
     s0, s1 = max(0, trial_start - pad), min(n, trial_end + pad)
     seg = eeg[:, s0:s1].astype(float)
-    if not np.isfinite(seg).all():
-        return None, 0, 0
 
-    # 1. Remove DC trend, 50 Hz power-line noise, and slow drifts BEFORE CAR
+    finite_ch = np.isfinite(seg).all(axis=1) & (np.ptp(seg, axis=1) > 1e-9)
+    if finite_ch.sum() < 4:
+        return None, 0, 0
+    seg = seg[finite_ch]
+    kept_names = [nm for nm, k in zip(eeg_names, finite_ch) if k] if eeg_names is not None else None
+
     seg = detrend(seg, axis=-1, type="linear")
     seg = apply_notch_sos(seg, fs, freq=NOTCH_FREQ_HZ)
     broad_pre_car = sosfiltfilt(make_sos(fs, 1.0, 45.0), seg, axis=-1)
 
-    # 2. Exclude extreme-variance outlier channels before computing Common Average Reference
     ch_std = np.std(broad_pre_car, axis=1)
     med_std = np.median(ch_std)
     mad_std = np.median(np.abs(ch_std - med_std)) + 1e-12
     clean_ch = (ch_std > 1e-9) & (ch_std < med_std + 6.0 * 1.4826 * mad_std)
-    if clean_ch.sum() >= 4:
-        ref = broad_pre_car[clean_ch].mean(axis=0, keepdims=True)
-    else:
-        ref = broad_pre_car.mean(axis=0, keepdims=True)
+    ref = (
+        broad_pre_car[clean_ch].mean(axis=0, keepdims=True)
+        if clean_ch.sum() >= 4
+        else broad_pre_car.mean(axis=0, keepdims=True)
+    )
 
     broad = broad_pre_car - ref
     seg_car = seg - ref
@@ -374,63 +296,57 @@ def eeg_trial_features(eeg, fs, trial_start, trial_end, eeg_names=None):
     off = trial_start - s0
     wlen = int(EEG_WINDOW_S * fs)
     step = max(1, int(wlen * (1 - EEG_OVERLAP)))
-    pair = _find_asym_pair(eeg_names) if eeg_names is not None else None
+    starts = list(range(0, (trial_end - trial_start) - wlen + 1, step))
+    n_win = len(starts)
+    if n_win == 0:
+        return None, 0, 0
 
-    win_feats, win_times, n_win = [], [], 0
-    for ws in range(0, (trial_end - trial_start) - wlen + 1, step):
-        n_win += 1
-        a, b = off + ws, off + ws + wlen
-        w = broad[:, a:b]
-        ptp = np.ptp(w, axis=1)
-        if np.mean((ptp > EEG_PTP_REJECT_V) | (ptp < 1e-9)) > 0.25:
-            continue
+    W_broad = np.stack([broad[:, off + ws : off + ws + wlen] for ws in starts], axis=0)
+    ptp = np.ptp(W_broad, axis=-1)
+    valid_mask = np.mean((ptp > EEG_PTP_REJECT_V) | (ptp < 1e-9), axis=1) <= 0.25
+    n_ok = int(valid_mask.sum())
+    if n_ok < EEG_MIN_VALID_WINDOWS:
+        return None, n_ok, n_win
 
-        f, psd = welch(w, fs=fs, nperseg=wlen, window="hann", detrend="constant", axis=-1)
-        tot_mask = (f >= 1.0) & (f <= 45.0)
-        total = _trapz(psd[:, tot_mask], f[tot_mask], axis=-1)
+    W_valid = W_broad[valid_mask]
+    valid_starts = np.asarray(starts)[valid_mask]
+    win_times = valid_starts / fs
+    pair = _find_asym_pair(kept_names) if kept_names is not None else None
 
-        feat = {}
-        for band, (lo, hi) in BANDS.items():
-            m = (f >= lo) & (f < hi)
-            absp = _trapz(psd[:, m], f[m], axis=-1)
-            feat[f"eeg_{band}_power"] = np.mean(np.log10(absp / (total + 1e-30) + 1e-12))
-            p = psd[:, m] / (psd[:, m].sum(-1, keepdims=True) + 1e-30)
-            ent = -(p * np.log(p + 1e-12)).sum(-1) / np.log(m.sum())
-            feat[f"eeg_{band}_entropy"] = np.mean(ent)
+    f, psd = welch(W_valid, fs=fs, nperseg=wlen, window="hann", detrend="constant", axis=-1)
+    tot_mask = (f >= 1.0) & (f <= 45.0)
+    total = _trapz(psd[..., tot_mask], f[tot_mask], axis=-1)
 
-            act, mob, comp = hjorth(filt[band][:, a:b])
-            feat[f"eeg_{band}_activity"] = np.nanmean(np.log10(act + 1e-30))
-            feat[f"eeg_{band}_mobility"] = np.nanmean(mob)
-            feat[f"eeg_{band}_complexity"] = np.nanmean(comp)
-
-            if band == "alpha" and pair is not None:
-                la = np.log10(absp + 1e-30)
-                feat["eeg_faa_alpha"] = float(la[pair[1]] - la[pair[0]])
-
-        win_feats.append(feat)
-        win_times.append(ws / fs)
-
-    if len(win_feats) < EEG_MIN_VALID_WINDOWS:
-        return None, len(win_feats), n_win
-
-    wdf = pd.DataFrame(win_feats)
-    agg = wdf.mean().to_dict()
-
-    # Temporal trajectory: second half (5-10s) minus first half (0-5s) of trial
+    agg = {}
     mid_s = ANALYSIS_S / 2.0
-    wt = np.asarray(win_times)
-    early_mask = wt < mid_s
-    late_mask = wt >= mid_s
-    for band in BANDS:
-        col = f"eeg_{band}_power"
-        if early_mask.any() and late_mask.any():
-            agg[f"eeg_{band}_power_delta_late_early"] = float(
-                wdf.loc[late_mask, col].mean() - wdf.loc[early_mask, col].mean()
-            )
-        else:
-            agg[f"eeg_{band}_power_delta_late_early"] = 0.0
+    early_m, late_m = win_times < mid_s, win_times >= mid_s
 
-    return agg, len(win_feats), n_win
+    for band, (lo, hi) in BANDS.items():
+        m = (f >= lo) & (f < hi)
+        absp = _trapz(psd[..., m], f[m], axis=-1)
+        rel_log_p = np.log10(absp / (total + 1e-30) + 1e-12).mean(axis=1)
+        agg[f"eeg_{band}_power"] = float(rel_log_p.mean())
+        agg[f"eeg_{band}_power_delta_late_early"] = (
+            float(rel_log_p[late_m].mean() - rel_log_p[early_m].mean())
+            if (early_m.any() and late_m.any())
+            else 0.0
+        )
+
+        p = psd[..., m] / (psd[..., m].sum(axis=-1, keepdims=True) + 1e-30)
+        ent = (-(p * np.log(p + 1e-12)).sum(axis=-1) / np.log(m.sum())).mean(axis=1)
+        agg[f"eeg_{band}_entropy"] = float(ent.mean())
+
+        W_band = np.stack([filt[band][:, off + ws : off + ws + wlen] for ws in valid_starts], axis=0)
+        act, mob, comp = hjorth(W_band)
+        agg[f"eeg_{band}_activity"] = float(np.nanmean(np.log10(act + 1e-30)))
+        agg[f"eeg_{band}_mobility"] = float(np.nanmean(mob))
+        agg[f"eeg_{band}_complexity"] = float(np.nanmean(comp))
+
+        if band == "alpha" and pair is not None:
+            la = np.log10(absp + 1e-30)
+            agg["eeg_faa_alpha"] = float((la[:, pair[1]] - la[:, pair[0]]).mean())
+
+    return agg, n_ok, n_win
 
 
 def _lowpass(x, fs, fc=2.0, order=2):
@@ -449,7 +365,7 @@ def extract_gsr_features(gsr, fs, trial_start, trial_end, base_start):
     if bad.any():
         idx = np.arange(seg.size)
         seg = np.interp(idx, idx[~bad], seg[~bad])
-    if np.std(seg) < 1e-6:  # flat / disconnected sensor
+    if np.std(seg) < 1e-6:
         return out
 
     sm = _lowpass(seg, fs)
@@ -469,10 +385,6 @@ def extract_gsr_features(gsr, fs, trial_start, trial_end, base_start):
     )
     return out
 
-
-# ==============================================================================
-# 3. MULTIMODAL EXTRACTION PIPELINE (ONE ROW PER TRIAL)
-# ==============================================================================
 
 def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
     rows = []
@@ -513,7 +425,19 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE):
     out_dir = Path(out_dir)
 
     labels = load_labels(data_dir)
-    trials = labels if scope == "all" else labels[labels["is_guilt_relevant"]].copy()
+    if scope == "all":
+        trials = labels
+    elif scope == "balanced":
+        guilt_rel = labels[labels["is_guilt_relevant"]]
+        non_guilt = (
+            labels[~labels["is_guilt_relevant"]]
+            .groupby("participant_id", group_keys=False)
+            .apply(lambda g: g.sample(n=min(len(g), MAX_NON_GUILT_PER_PARTICIPANT), random_state=SEED))
+        )
+        trials = pd.concat([guilt_rel, non_guilt]).sort_values(KEYS).reset_index(drop=True)
+    else:
+        trials = labels[labels["is_guilt_relevant"]].copy()
+
     build_participant_trial_table(trials, out_dir)
 
     stats, rows, printed_scale = Counter(), [], False
@@ -568,32 +492,19 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE):
     out_dir.mkdir(parents=True, exist_ok=True)
     features.to_csv(out_dir / "guilt_trial_level_features.csv", index=False)
 
-    # Export verified trial tables & standalone (participant_id, day, start_marker) lookup
     if not features.empty:
         verified_df = features[features["has_gsr"] & features["has_eeg"]].copy()
         verified_df.to_csv(out_dir / "participant_trials_verified_table.csv", index=False)
         verified_df[KEYS].drop_duplicates().to_csv(out_dir / "participant_markers_only.csv", index=False)
 
-    print(
-        f"Requested trials: {len(trials)} | extracted: {stats['trials_extracted']} | "
-        f"with GSR: {stats['gsr_ok']} | with EEG: {stats['eeg_ok']}"
-    )
-    print("Drop reasons:", {k: v for k, v in stats.items() if k not in ("trials_extracted", "gsr_ok", "eeg_ok")})
     return features, trials
 
-
-# ==============================================================================
-# 4. CORRELATIONS, CROSS-MODAL EEG-GSR COUPLING & WITHIN-SUBJECT CONTRAST
-# ==============================================================================
 
 def feature_groups(df, include_optional_faa=False):
     gsr = [c for c in GSR_FEATURES if c in df.columns]
     eeg = [
-        c
-        for c in df.columns
-        if c.startswith("eeg_")
-        and not c.startswith("eeg_windows")
-        and (include_optional_faa or c != "eeg_faa_alpha")
+        c for c in df.columns
+        if c.startswith("eeg_") and not c.startswith("eeg_windows") and (include_optional_faa or c != "eeg_faa_alpha")
     ]
     return gsr, eeg
 
@@ -605,7 +516,7 @@ def describe_feature(f):
     return "EEG", parts[1], "_".join(parts[2:])
 
 
-def zscore_within_participant(df, cols, group="participant_id", min_n=5):
+def zscore_within_participant(df, cols, group="participant_id", min_n=2):
     g = df.groupby(group)[cols]
     z = (df[cols] - g.transform("mean")) / g.transform("std").replace(0, np.nan)
     z[df.groupby(group)[cols[0]].transform("count") < min_n] = np.nan
@@ -639,15 +550,17 @@ def complete_case(df, cols):
     return df[df["has_gsr"] & df["has_eeg"]].dropna(subset=cols).reset_index(drop=True)
 
 
-def correlation_analysis(
-    features, targets=FLAGS, within_subject=True, n_boot=2000, min_class=10, seed=SEED
-):
+def correlation_analysis(features, targets=FLAGS, within_subject=True, n_boot=2000, min_class=5, seed=SEED):
     gsr, eeg = feature_groups(features, include_optional_faa=False)
     cols = gsr + eeg
     d = complete_case(features, cols)
+    if d.empty:
+        return pd.DataFrame()
     X = zscore_within_participant(d, cols) if within_subject else d[cols].copy()
     ok = X.notna().all(axis=1).to_numpy()
     d, X = d[ok].reset_index(drop=True), X[ok].to_numpy()
+    if len(d) == 0:
+        return pd.DataFrame()
 
     R = rankdata(X, axis=0)
     uniq = d["participant_id"].unique()
@@ -659,7 +572,6 @@ def correlation_analysis(
         y = d[tgt].astype(int).to_numpy()
         n_pos = int(y.sum())
         if n_pos < min_class or len(y) - n_pos < min_class:
-            print(f"[corr] skipping {tgt}: n_pos={n_pos}, n_neg={len(y) - n_pos}")
             continue
         T = rankdata(y)
         rho = _col_corr(R, T)
@@ -671,27 +583,15 @@ def correlation_analysis(
             boots[b] = _col_corr(R[ix], T[ix])
 
         nb = int((~np.isnan(boots[:, 0])).sum())
-        lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0)
-        p = 2 * np.minimum(
-            ((boots <= 0).sum(0) + 1) / (nb + 1),
-            ((boots >= 0).sum(0) + 1) / (nb + 1),
-        )
+        lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0) if nb > 0 else (np.full(len(cols), np.nan), np.full(len(cols), np.nan))
+        p = 2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1)) if nb > 0 else np.ones(len(cols))
         for j, f in enumerate(cols):
             mod, band, metric = describe_feature(f)
             rows.append(
                 dict(
-                    target=tgt,
-                    feature=f,
-                    modality=mod,
-                    band=band,
-                    metric=metric,
-                    rho=rho[j],
-                    ci_lo=lo[j],
-                    ci_hi=hi[j],
-                    p_boot=min(p[j], 1.0),
-                    n_trials=len(y),
-                    n_pos=n_pos,
-                    n_participants=len(uniq),
+                    target=tgt, feature=f, modality=mod, band=band, metric=metric,
+                    rho=rho[j], ci_lo=lo[j], ci_hi=hi[j], p_boot=min(p[j], 1.0),
+                    n_trials=len(y), n_pos=n_pos, n_participants=len(uniq),
                 )
             )
     tbl = pd.DataFrame(rows)
@@ -702,10 +602,7 @@ def correlation_analysis(
     return tbl
 
 
-def cross_modal_eeg_gsr_coupling(
-    features, within_subject=True, n_boot=1000, seed=SEED
-) -> pd.DataFrame:
-    """Direct Spearman coupling between autonomic GSR metrics and cortical EEG features."""
+def cross_modal_eeg_gsr_coupling(features, within_subject=True, n_boot=1000, seed=SEED) -> pd.DataFrame:
     gsr, eeg = feature_groups(features, include_optional_faa=False)
     cols = gsr + eeg
     d = complete_case(features, cols)
@@ -714,11 +611,12 @@ def cross_modal_eeg_gsr_coupling(
 
     X = zscore_within_participant(d, cols) if within_subject else d[cols].copy()
     ok = X.notna().all(axis=1).to_numpy()
-    d = d[ok].reset_index(drop=True)
-    X = X[ok].reset_index(drop=True)
+    d, X = d[ok].reset_index(drop=True), X[ok].reset_index(drop=True)
+    if len(d) < 5:
+        return pd.DataFrame()
 
     subsets = {"all_trials": np.ones(len(d), dtype=bool)}
-    if "guilt_primary" in d.columns and d["guilt_primary"].sum() >= 15:
+    if "guilt_primary" in d.columns and d["guilt_primary"].sum() >= 10:
         subsets["guilt_primary_only"] = d["guilt_primary"].astype(bool).to_numpy()
 
     rng = np.random.default_rng(seed)
@@ -727,7 +625,7 @@ def cross_modal_eeg_gsr_coupling(
         sub_d = d[mask].reset_index(drop=True)
         sub_X = X[mask].reset_index(drop=True)
         uniq = sub_d["participant_id"].unique()
-        if len(uniq) < 5:
+        if len(uniq) < 2:
             continue
         idx_by = [np.where(sub_d["participant_id"].to_numpy() == u)[0] for u in uniq]
 
@@ -740,26 +638,15 @@ def cross_modal_eeg_gsr_coupling(
                 ix = np.concatenate([idx_by[i] for i in rng.integers(0, len(uniq), len(uniq))])
                 boots[b] = _col_corr(R_eeg[ix], t_vec[ix])
             nb = int((~np.isnan(boots[:, 0])).sum())
-            lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0)
-            p = 2 * np.minimum(
-                ((boots <= 0).sum(0) + 1) / (nb + 1),
-                ((boots >= 0).sum(0) + 1) / (nb + 1),
-            )
+            lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0) if nb > 0 else (np.full(len(eeg), np.nan), np.full(len(eeg), np.nan))
+            p = 2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1)) if nb > 0 else np.ones(len(eeg))
             for j, e_col in enumerate(eeg):
                 _, band, metric = describe_feature(e_col)
                 rows.append(
                     dict(
-                        subset=subset_name,
-                        gsr_feature=g_col,
-                        eeg_feature=e_col,
-                        eeg_band=band,
-                        eeg_metric=metric,
-                        rho=rho[j],
-                        ci_lo=lo[j],
-                        ci_hi=hi[j],
-                        p_boot=min(p[j], 1.0),
-                        n_trials=len(sub_d),
-                        n_participants=len(uniq),
+                        subset=subset_name, gsr_feature=g_col, eeg_feature=e_col,
+                        eeg_band=band, eeg_metric=metric, rho=rho[j], ci_lo=lo[j], ci_hi=hi[j],
+                        p_boot=min(p[j], 1.0), n_trials=len(sub_d), n_participants=len(uniq),
                     )
                 )
 
@@ -769,14 +656,17 @@ def cross_modal_eeg_gsr_coupling(
     return tbl
 
 
-def within_subject_contrast(features, target="guilt_primary", min_each=2, min_subjects=6):
-    """Per-participant mean(z-feature | target=1) - mean(z-feature | target=0); Wilcoxon across participants."""
+def within_subject_contrast(features, target="guilt_primary", min_each=2, min_subjects=3):
     gsr, eeg = feature_groups(features, include_optional_faa=False)
     cols = gsr + eeg
     d = complete_case(features, cols)
+    if d.empty:
+        return pd.DataFrame()
     Z = zscore_within_participant(d, cols)
     Z[["participant_id", target]] = d[["participant_id", target]]
     Z = Z.dropna(subset=cols)
+    if Z.empty:
+        return pd.DataFrame()
     Z[target] = Z[target].astype(int)
 
     cnt = Z.groupby(["participant_id", target]).size().unstack(fill_value=0)
@@ -795,15 +685,9 @@ def within_subject_contrast(features, target="guilt_primary", min_each=2, min_su
             mod, band, metric = describe_feature(f)
             rows.append(
                 dict(
-                    target=target,
-                    feature=f,
-                    modality=mod,
-                    band=band,
-                    metric=metric,
-                    median_diff_SD=np.median(v),
-                    frac_subjects_positive=(v > 0).mean(),
-                    n_subjects=len(v),
-                    p_wilcoxon=p,
+                    target=target, feature=f, modality=mod, band=band, metric=metric,
+                    median_diff_SD=np.median(v), frac_subjects_positive=(v > 0).mean(),
+                    n_subjects=len(v), p_wilcoxon=p,
                 )
             )
     tbl = pd.DataFrame(rows)
@@ -814,12 +698,7 @@ def within_subject_contrast(features, target="guilt_primary", min_each=2, min_su
 
 def top_features(tbl, target, k_gsr=4, k_eeg=8):
     t = tbl[tbl["target"] == target]
-    return pd.concat(
-        [
-            t[t["modality"] == "GSR"].nlargest(k_gsr, "abs_rho"),
-            t[t["modality"] == "EEG"].nlargest(k_eeg, "abs_rho"),
-        ]
-    )
+    return pd.concat([t[t["modality"] == "GSR"].nlargest(k_gsr, "abs_rho"), t[t["modality"] == "EEG"].nlargest(k_eeg, "abs_rho")])
 
 
 def save_corr_heatmap(tbl, out_path: Path, title="Spearman rho (within-subject z; * q<.05, ** q<.01)"):
@@ -835,17 +714,7 @@ def save_corr_heatmap(tbl, out_path: Path, title="Spearman rho (within-subject z
     stars = q.map(lambda v: "**" if v < 0.01 else "*" if v < 0.05 else "")
     annot = rho.round(2).astype(str) + stars
     fig, ax = plt.subplots(figsize=(8, 0.28 * len(order) + 1.8))
-    sns.heatmap(
-        rho,
-        cmap="coolwarm",
-        center=0,
-        annot=annot,
-        fmt="",
-        linewidths=0.4,
-        cbar_kws={"label": "Spearman rho"},
-        ax=ax,
-        annot_kws={"fontsize": 7},
-    )
+    sns.heatmap(rho, cmap="coolwarm", center=0, annot=annot, fmt="", linewidths=0.4, cbar_kws={"label": "Spearman rho"}, ax=ax, annot_kws={"fontsize": 7})
     ax.set_title(title, fontsize=10)
     plt.tight_layout()
     fig.savefig(out_path, dpi=200)
@@ -860,54 +729,25 @@ def save_coupling_heatmap(coupling_tbl, out_path: Path):
         return
     rho = sub.pivot(index="eeg_feature", columns="gsr_feature", values="rho")
     q = sub.pivot(index="eeg_feature", columns="gsr_feature", values="q_fdr")
-    order = sorted(
-        rho.index,
-        key=lambda f: (list(BANDS).index(f.split("_")[1]) if f.split("_")[1] in BANDS else 99, f),
-    )
+    order = sorted(rho.index, key=lambda f: (list(BANDS).index(f.split("_")[1]) if f.split("_")[1] in BANDS else 99, f))
     rho, q = rho.loc[order], q.loc[order]
     stars = q.map(lambda v: "**" if v < 0.01 else "*" if v < 0.05 else "")
     annot = rho.round(2).astype(str) + stars
     fig, ax = plt.subplots(figsize=(9, 0.28 * len(order) + 2.0))
-    sns.heatmap(
-        rho,
-        cmap="coolwarm",
-        center=0,
-        annot=annot,
-        fmt="",
-        linewidths=0.4,
-        cbar_kws={"label": "Spearman rho"},
-        ax=ax,
-        annot_kws={"fontsize": 7},
-    )
+    sns.heatmap(rho, cmap="coolwarm", center=0, annot=annot, fmt="", linewidths=0.4, cbar_kws={"label": "Spearman rho"}, ax=ax, annot_kws={"fontsize": 7})
     ax.set_title("Cross-Modal Coupling: EEG Oscillations vs. Autonomic Sweat (GSR)", fontsize=10)
     plt.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
 
 
-# ==============================================================================
-# 5. SUBJECT-INDEPENDENT PREDICTABILITY BENCHMARK & INTERPRETABILITY
-# ==============================================================================
-
 def make_model(name):
     clf = {
         "LogReg": lambda: LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000),
         "SVM-RBF": lambda: SVC(kernel="rbf", C=1.0, class_weight="balanced"),
-        "RandomForest": lambda: RandomForestClassifier(
-            n_estimators=150,
-            min_samples_leaf=5,
-            n_jobs=-1,
-            class_weight="balanced_subsample",
-            random_state=SEED,
-        ),
+        "RandomForest": lambda: RandomForestClassifier(n_estimators=150, min_samples_leaf=5, n_jobs=-1, class_weight="balanced_subsample", random_state=SEED),
     }[name]()
-    return Pipeline(
-        [
-            ("impute", SimpleImputer(strategy="median")),
-            ("scale", StandardScaler()),
-            ("clf", clf),
-        ]
-    )
+    return Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler()), ("clf", clf)])
 
 
 def predict_score(model, X):
@@ -951,14 +791,12 @@ def run_cv(X, y, g, feature_sets, model_name, col_names, n_repeats=5, n_splits=5
     weight_summary = None
     if comb_weights:
         W = np.vstack(comb_weights)
-        weight_summary = pd.DataFrame(
-            {
-                "feature": col_names,
-                "mean_importance": W.mean(axis=0),
-                "std_importance": W.std(axis=0),
-                "abs_mean_importance": np.abs(W.mean(axis=0)),
-            }
-        )
+        weight_summary = pd.DataFrame({
+            "feature": col_names,
+            "mean_importance": W.mean(axis=0),
+            "std_importance": W.std(axis=0),
+            "abs_mean_importance": np.abs(W.mean(axis=0)),
+        })
     return oof, weight_summary
 
 
@@ -981,18 +819,14 @@ def summarize_oof(oof, y, g, n_boot=1000, seed=SEED):
             aucs.append(roc_auc_score(y[m], oof[n][r][m]))
             f1s.append(f1_score(y[m], pred, average="macro"))
             bas.append(balanced_accuracy_score(y[m], pred))
-        wsa = [
-            roc_auc_score(y[ix], mean_p[n][ix])
-            for ix in idx_by.values()
-            if ok[ix].all() and y[ix].sum() >= 2 and (1 - y[ix]).sum() >= 2
-        ]
+        wsa = [roc_auc_score(y[ix], mean_p[n][ix]) for ix in idx_by.values() if ok[ix].all() and y[ix].sum() >= 2 and (1 - y[ix]).sum() >= 2]
         summ[n] = dict(
-            auc=np.mean(aucs),
+            auc=np.mean(aucs) if aucs else np.nan,
             auc_sd_repeats=np.std(aucs, ddof=1) if len(aucs) > 1 else np.nan,
-            macro_f1=np.mean(f1s),
-            bal_acc=np.mean(bas),
+            macro_f1=np.mean(f1s) if f1s else np.nan,
+            bal_acc=np.mean(bas) if bas else np.nan,
             within_subj_auc=np.median(wsa) if wsa else np.nan,
-            auc_ens=roc_auc_score(y[ok], mean_p[n][ok]),
+            auc_ens=roc_auc_score(y[ok], mean_p[n][ok]) if len(np.unique(y[ok])) == 2 else np.nan,
             _first_rep_auc=aucs[0] if aucs else np.nan,
         )
 
@@ -1008,21 +842,14 @@ def summarize_oof(oof, y, g, n_boot=1000, seed=SEED):
 
     boot = {n: np.array(v) for n, v in boot.items()}
     for n in names:
-        summ[n]["auc_lo"], summ[n]["auc_hi"] = (
-            np.percentile(boot[n], [2.5, 97.5]) if len(boot[n]) > 20 else (np.nan, np.nan)
-        )
+        summ[n]["auc_lo"], summ[n]["auc_hi"] = (np.percentile(boot[n], [2.5, 97.5]) if len(boot[n]) > 20 else (np.nan, np.nan))
     return summ, boot
 
 
 def fusion_deltas(summ, boot):
     singles = [n for n in ("GSR", "EEG") if n in summ]
-    best = max(singles, key=lambda n: summ[n]["auc_ens"])
-    pairs = [
-        ("EEG+GSR", "EEG"),
-        ("EEG+GSR", "GSR"),
-        ("EEG+GSR", f"best single ({best})"),
-        ("Late fusion", f"best single ({best})"),
-    ]
+    best = max(singles, key=lambda n: summ[n]["auc_ens"] if not np.isnan(summ[n]["auc_ens"]) else -1)
+    pairs = [("EEG+GSR", "EEG"), ("EEG+GSR", "GSR"), ("EEG+GSR", f"best single ({best})"), ("Late fusion", f"best single ({best})")]
     rows = []
     for a, b in pairs:
         bb = best if b.startswith("best") else b
@@ -1030,15 +857,7 @@ def fusion_deltas(summ, boot):
             continue
         d = boot[a] - boot[bb]
         lo, hi = np.percentile(d, [2.5, 97.5])
-        rows.append(
-            dict(
-                comparison=f"{a} - {b}",
-                delta_auc=summ[a]["auc_ens"] - summ[bb]["auc_ens"],
-                ci_lo=lo,
-                ci_hi=hi,
-                reliable_gain=bool(lo > 0),
-            )
-        )
+        rows.append(dict(comparison=f"{a} - {b}", delta_auc=summ[a]["auc_ens"] - summ[bb]["auc_ens"], ci_lo=lo, ci_hi=hi, reliable_gain=bool(lo > 0)))
     return rows
 
 
@@ -1060,16 +879,8 @@ def get_tasks(d):
 
 
 def run_benchmark(
-    features,
-    models=("LogReg", "SVM-RBF", "RandomForest"),
-    norms=("within-subject z", "none"),
-    n_repeats=5,
-    n_perm=100,
-    n_boot=1000,
-    perm_model="LogReg",
-    min_class=20,
-    min_subjects=6,
-    seed=SEED,
+    features, models=("LogReg", "SVM-RBF", "RandomForest"), norms=("within-subject z", "none"),
+    n_repeats=5, n_perm=50, n_boot=1000, perm_model="LogReg", min_class=5, min_subjects=3, seed=SEED,
 ):
     gsr, eeg = feature_groups(features, include_optional_faa=False)
     cols = gsr + eeg
@@ -1083,34 +894,27 @@ def run_benchmark(
             d = d.dropna(subset=cols).reset_index(drop=True)
 
         for task, (td, target) in get_tasks(d).items():
-            if target not in td.columns:
+            if target not in td.columns or td.empty:
                 continue
             td = td.reset_index(drop=True)
             y = td[target].astype(int).to_numpy()
             g = td["participant_id"].to_numpy()
             n_pos = int(y.sum())
             n_both = sum(1 for u in np.unique(g) if 0 < y[g == u].sum() < (g == u).sum())
-            if n_pos < min_class or len(y) - n_pos < min_class or len(np.unique(g)) < min_subjects:
-                print(
-                    f"[bench] skipping '{task}' ({norm}): n_pos={n_pos}, n_neg={len(y) - n_pos}, "
-                    f"participants={len(np.unique(g))}"
-                )
+            pos_g = td.loc[y == 1, "participant_id"].nunique()
+            neg_g = td.loc[y == 0, "participant_id"].nunique()
+            n_splits = min(5, pos_g, neg_g)
+            if n_pos < min_class or len(y) - n_pos < min_class or n_splits < 2:
                 continue
 
             X = td[cols].to_numpy(dtype=float)
             ix = {c: i for i, c in enumerate(cols)}
-            fsets = {
-                "GSR": [ix[c] for c in gsr],
-                "EEG": [ix[c] for c in eeg],
-                "EEG+GSR": [ix[c] for c in cols],
-            }
+            fsets = {"GSR": [ix[c] for c in gsr], "EEG": [ix[c] for c in eeg], "EEG+GSR": [ix[c] for c in cols]}
 
             for model in models:
-                oof, w_df = run_cv(X, y, g, fsets, model, cols, n_repeats=n_repeats, seed=seed)
+                oof, w_df = run_cv(X, y, g, fsets, model, cols, n_repeats=n_repeats, n_splits=n_splits, seed=seed)
                 if w_df is not None:
-                    w_df["task"] = task
-                    w_df["norm"] = norm
-                    w_df["model"] = model
+                    w_df["task"], w_df["norm"], w_df["model"] = task, norm, model
                     imp_rows.append(w_df)
 
                 summ, boot = summarize_oof(oof, y, g, n_boot=n_boot, seed=seed)
@@ -1120,9 +924,7 @@ def run_benchmark(
                     null = {n: [] for n in summ}
                     for _ in range(n_perm):
                         yp = permute_within(y, g, rng)
-                        o, _ = run_cv(
-                            X, yp, g, fsets, model, cols, n_repeats=1, seed=int(rng.integers(1e6))
-                        )
+                        o, _ = run_cv(X, yp, g, fsets, model, cols, n_repeats=1, n_splits=n_splits, seed=int(rng.integers(1e6)))
                         for n in null:
                             m = ~np.isnan(o[n][0])
                             if len(np.unique(yp[m])) == 2:
@@ -1131,28 +933,14 @@ def run_benchmark(
                 for n, s in summ.items():
                     pperm = np.nan
                     if null and len(null[n]) > 5:
-                        pperm = (1 + np.sum(np.array(null[n]) >= s["_first_rep_auc"])) / (
-                            len(null[n]) + 1
-                        )
+                        pperm = (1 + np.sum(np.array(null[n]) >= s["_first_rep_auc"])) / (len(null[n]) + 1)
                     res_rows.append(
                         dict(
-                            task=task,
-                            norm=norm,
-                            model=model,
-                            modality=n,
-                            n_trials=len(y),
-                            n_pos=n_pos,
-                            n_participants=len(np.unique(g)),
-                            n_participants_with_both_classes=n_both,
+                            task=task, norm=norm, model=model, modality=n, n_trials=len(y), n_pos=n_pos,
+                            n_participants=len(np.unique(g)), n_participants_with_both_classes=n_both,
                             n_features=len(fsets[n]) if n in fsets else len(cols),
-                            auc=s["auc"],
-                            auc_sd_repeats=s["auc_sd_repeats"],
-                            auc_lo=s["auc_lo"],
-                            auc_hi=s["auc_hi"],
-                            macro_f1=s["macro_f1"],
-                            bal_acc=s["bal_acc"],
-                            within_subj_auc=s["within_subj_auc"],
-                            perm_p=pperm,
+                            auc=s["auc"], auc_sd_repeats=s["auc_sd_repeats"], auc_lo=s["auc_lo"], auc_hi=s["auc_hi"],
+                            macro_f1=s["macro_f1"], bal_acc=s["bal_acc"], within_subj_auc=s["within_subj_auc"], perm_p=pperm,
                         )
                     )
                 for r in fusion_deltas(summ, boot):
@@ -1178,17 +966,7 @@ def save_benchmark_plot(bench, out_path: Path, norm="within-subject z"):
         for k, m in enumerate(models):
             tm = t[t["model"] == m].set_index("modality").reindex(order)
             x = np.arange(len(order)) + k * w
-            ax.bar(
-                x,
-                tm["auc"],
-                w,
-                label=m,
-                yerr=[
-                    np.clip(tm["auc"] - tm["auc_lo"], 0, None),
-                    np.clip(tm["auc_hi"] - tm["auc"], 0, None),
-                ],
-                capsize=2,
-            )
+            ax.bar(x, tm["auc"], w, label=m, yerr=[np.clip(tm["auc"] - tm["auc_lo"], 0, None), np.clip(tm["auc_hi"] - tm["auc"], 0, None)], capsize=2)
         ax.axhline(0.5, color="k", ls="--", lw=1)
         ax.set_xticks(np.arange(len(order)) + 0.4 - w / 2)
         ax.set_xticklabels(order, rotation=15)
@@ -1205,11 +983,7 @@ def save_benchmark_plot(bench, out_path: Path, norm="within-subject z"):
 def save_feature_importance_plot(imp_df, out_path: Path):
     if imp_df is None or imp_df.empty:
         return
-    sub = imp_df[
-        (imp_df["norm"] == "within-subject z")
-        & (imp_df["model"] == "LogReg")
-        & (imp_df["task"].str.startswith("A:"))
-    ]
+    sub = imp_df[(imp_df["norm"] == "within-subject z") & (imp_df["model"] == "LogReg") & (imp_df["task"].str.startswith("A:"))]
     if sub.empty:
         sub = imp_df.iloc[:30]
     top = sub.nlargest(15, "abs_mean_importance").sort_values("mean_importance")
@@ -1224,10 +998,6 @@ def save_feature_importance_plot(imp_df, out_path: Path):
     plt.close(fig)
 
 
-# ==============================================================================
-# 6. AUTO-GENERATED MARKDOWN REPORT
-# ==============================================================================
-
 def md_table(df, floatfmt="{:.3f}"):
     if df is None or len(df) == 0:
         return "_(none)_\n"
@@ -1235,16 +1005,7 @@ def md_table(df, floatfmt="{:.3f}"):
     head = "| " + " | ".join(map(str, d.columns)) + " |\n|" + "---|" * len(d.columns) + "\n"
     body = ""
     for _, r in d.iterrows():
-        body += (
-            "| "
-            + " | ".join(
-                floatfmt.format(v)
-                if isinstance(v, (float, np.floating)) and not pd.isna(v)
-                else ("" if pd.isna(v) else str(v))
-                for v in r
-            )
-            + " |\n"
-        )
+        body += "| " + " | ".join(floatfmt.format(v) if isinstance(v, (float, np.floating)) and not pd.isna(v) else ("" if pd.isna(v) else str(v)) for v in r) + " |\n"
     return head + body
 
 
@@ -1269,8 +1030,6 @@ def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, 
             L.append(f"\n**{tgt}**\n\n")
             cols = ["feature", "rho", "ci_lo", "ci_hi", "q_fdr", "direction"]
             L.append(md_table(top_features(corr, tgt)[cols]))
-        n_sig = int((corr["q_fdr"] < 0.05).sum())
-        L.append(f"\n{n_sig}/{len(corr)} tests have q < .05.\n")
 
     if coupling is not None and not coupling.empty:
         L.append("\n**Top Cross-Modal EEG-GSR Coupling Pairs (Spearman rho)**\n\n")
@@ -1286,45 +1045,19 @@ def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, 
     if bench is not None and not bench.empty:
         b = bench[bench["norm"] == "within-subject z"] if (bench["norm"] == "within-subject z").any() else bench
         for (task, model), t in b.groupby(["task", "model"]):
-            L.append(
-                f"\n**{task}, {model}** (n={t['n_trials'].iloc[0]} trials, "
-                f"{t['n_participants'].iloc[0]} participants)\n\n"
-            )
-            L.append(
-                md_table(
-                    t[["modality", "auc", "auc_lo", "auc_hi", "macro_f1", "bal_acc", "within_subj_auc", "perm_p"]]
-                )
-            )
+            L.append(f"\n**{task}, {model}** (n={t['n_trials'].iloc[0]} trials, {t['n_participants'].iloc[0]} participants)\n\n")
+            L.append(md_table(t[["modality", "auc", "auc_lo", "auc_hi", "macro_f1", "bal_acc", "within_subj_auc", "perm_p"]]))
         if fusion is not None and not fusion.empty:
             f = fusion[fusion["norm"].isin(b["norm"].unique())]
             L.append("\n**Fusion Gain (AUC Difference, Participant-Bootstrap 95% CI)**\n\n")
             L.append(md_table(f[["task", "model", "comparison", "delta_auc", "ci_lo", "ci_hi", "reliable_gain"]]))
-            n_rel = int(f["reliable_gain"].sum())
-            L.append(f"\nFusion gain is reliable (CI excludes 0) in {n_rel}/{len(f)} comparisons.\n")
 
-    if imp_df is not None and not imp_df.empty:
-        sub_imp = imp_df[(imp_df["norm"] == "within-subject z") & (imp_df["model"] == "LogReg") & (imp_df["task"].str.startswith("A:"))]
-        if not sub_imp.empty:
-            L.append("\n**Top Predictive Features (LogReg Standardized Weights, Task A)**\n\n")
-            L.append(md_table(sub_imp.nlargest(10, "abs_mean_importance")[["feature", "mean_importance", "std_importance"]]))
-
-    L.append(
-        "\n## 4. Methodological Safeguards & Caveats\n"
-        "- 50 Hz notch + 1-45 Hz bandpass + MAD bad-channel rejection are applied prior to CAR.\n"
-        "- One row per trial prevents window-level pseudo-replication; late-vs-early deltas capture intra-trial dynamics.\n"
-        "- Participants are the unit of inference across cluster bootstrap, Wilcoxon tests, and StratifiedGroupKFold.\n"
-        "- Class imbalance is accounted for via balanced class weights, Macro-F1, balanced accuracy, and within-subject permutation nulls.\n"
-    )
     text = "".join(L)
     if out_path:
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         Path(out_path).write_text(text, encoding="utf-8")
     return text
 
-
-# ==============================================================================
-# 7. MAIN PIPELINE ENTRYPOINT (CLOUD GPU & LOCAL)
-# ==============================================================================
 
 def process(data_dir: Path, out_dir: Path) -> None:
     data_dir = Path(data_dir)
@@ -1357,18 +1090,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
     save_benchmark_plot(bench, out_dir / "benchmark_none.png", norm="none")
     save_feature_importance_plot(imp_df, out_dir / "feature_importance.png")
 
-    build_report(
-        labels_all,
-        features,
-        corr,
-        coupling,
-        contrast,
-        bench,
-        fusion,
-        imp_df,
-        out_dir / "guilt_report.md",
-    )
-    print("Pipeline v4 complete! All CSVs, PNG figures, and guilt_report.md saved to:", out_dir)
+    build_report(labels_all, features, corr, coupling, contrast, bench, fusion, imp_df, out_dir / "guilt_report.md")
+    print("Pipeline v4 complete! Saved all files to:", out_dir)
 
 
 if __name__ == "__main__":
