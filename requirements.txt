@@ -11,10 +11,6 @@ pyedflib==0.1.42
 numpy==2.4.6
 pandas==3.0.1
 scipy==1.17.1
-numpy
-pandas
-scipy
-mne
 scikit-learn
 matplotlib
 seaborn
