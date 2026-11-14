@@ -3,6 +3,7 @@ Multimodal Guilt Analysis v4 (Cloud GPU Optimized): EEG + GSR, Trial-Level, Subj
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -82,16 +83,89 @@ FLAGS = [
     "guilt_any",
 ]
 KEYS = ["participant_id", "day", "start_marker"]
-REQUIRED_LABEL_COLS = KEYS + ["default_emotion_label", "final_emotion_label", "secondary_emotions"]
+REQUIRED_LABEL_COLS = KEYS + ["default_emotion_label", "final_emotion_label"]
 
 
 def parse_secondary(value):
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return []
+    if isinstance(value, (list, tuple)):
+        return [str(e).strip().lower() for e in value if str(e).strip()]
     s = str(value).strip()
-    if s.lower() in ("", "nan", "none"):
+    if s.lower() in ("", "nan", "none", "[]"):
         return []
-    return [e.strip().lower() for e in re.split(r"[,;|]", s) if e.strip()]
+    s = s.strip("[]")
+    return [e.strip().strip("'\"").lower() for e in re.split(r"[,;|]", s) if e.strip().strip("'\"")]
+
+
+def resolve_secondary_emotions(labels: pd.DataFrame, data_dir: Path) -> pd.DataFrame:
+    """Auto-detect Questionnaire 2 / secondary emotion column(s) in labels_train.csv or _metadata.json."""
+    out = labels.copy()
+    print("labels_train.csv columns:", list(out.columns))
+
+    if "secondary_emotions" in out.columns:
+        return out
+
+    # 1. Check candidate column names in labels_train.csv
+    known_core = set(KEYS + ["video", "video_theme", "duration", "default_emotion_label", "final_emotion_label", "rating_valence", "rating_arousal"])
+    candidates = [
+        c for c in out.columns
+        if c not in known_core and any(
+            k in c.lower() for k in ("secondary", "other_emotion", "selected_emotion", "q2", "multi_emotion", "extra_emotion", "emotion_2", "self_report", "report", "emotion")
+        )
+    ]
+    if candidates:
+        print(f"Mapping secondary_emotions from labels_train.csv column(s): {candidates}")
+        if len(candidates) == 1:
+            out["secondary_emotions"] = out[candidates[0]]
+        else:
+            out["secondary_emotions"] = (
+                out[candidates]
+                .astype(str)
+                .apply(lambda r: ",".join(v for v in r if v.lower() not in ("nan", "none", "")), axis=1)
+            )
+        return out
+
+    # 2. Check per-day _metadata.json files if present
+    sec_map = {}
+    for (p_id, day), _ in out.groupby(["participant_id", "day"]):
+        for folder in ("CURATED", "PREPROCESSED"):
+            mpath = Path(data_dir) / folder / str(p_id) / f"{p_id}_day-{int(day)}_metadata.json"
+            if mpath.exists():
+                try:
+                    meta = json.loads(mpath.read_text(encoding="utf-8"))
+                    trials_meta = meta.get("trials") or meta.get("events") or meta.get("videos") or []
+                    if isinstance(trials_meta, list):
+                        for item in trials_meta:
+                            if not isinstance(item, dict):
+                                continue
+                            mk = item.get("start_marker") or item.get("marker")
+                            sec_val = (
+                                item.get("secondary_emotions")
+                                or item.get("secondary_emotion")
+                                or item.get("other_emotions")
+                                or item.get("selected_emotions")
+                                or item.get("q2")
+                            )
+                            if mk is not None and sec_val is not None:
+                                if isinstance(sec_val, list):
+                                    sec_val = ",".join(map(str, sec_val))
+                                sec_map[(str(p_id), int(day), float(mk))] = str(sec_val)
+                except Exception:
+                    pass
+                break
+
+    if sec_map:
+        print(f"Recovered secondary_emotions for {len(sec_map)} trials from _metadata.json")
+        out["secondary_emotions"] = [
+            sec_map.get((str(r.participant_id), int(r.day), float(r.start_marker)), "")
+            for r in out.itertuples()
+        ]
+    else:
+        print("Note: No secondary_emotions column found; initializing empty secondary_emotions.")
+        out["secondary_emotions"] = ""
+
+    return out
 
 
 def add_guilt_flags(labels: pd.DataFrame) -> pd.DataFrame:
@@ -122,6 +196,7 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
     labels = labels.dropna(subset=KEYS + ["final_emotion_label"]).copy()
     labels["day"] = pd.to_numeric(labels["day"]).astype(int)
     labels["start_marker"] = pd.to_numeric(labels["start_marker"])
+    labels = resolve_secondary_emotions(labels, data_dir)
     labels = add_guilt_flags(labels)
 
     videos_path = data_dir / "videos" / "videos.csv"
@@ -143,6 +218,7 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
             labels = labels.merge(pmeta, on="participant_id", how="left")
 
     if "duration" in labels.columns:
+        labels["duration"] = pd.to_numeric(labels["duration"], errors="coerce")
         labels = labels[labels["duration"] >= min_duration].copy()
 
     if labels.duplicated(KEYS).any():
@@ -159,9 +235,10 @@ def distribution_summary(trials: pd.DataFrame) -> dict:
         "trials (unique participant x day x start_marker)": t[KEYS].drop_duplicates().shape[0],
     }
     if "age" in t.columns and t["age"].notna().any():
-        p_ages = t.drop_duplicates("participant_id")["age"].dropna()
-        overview_dict["participant age mean (years)"] = float(p_ages.mean())
-        overview_dict["participant age std (years)"] = float(p_ages.std())
+        p_ages = pd.to_numeric(t.drop_duplicates("participant_id")["age"], errors="coerce").dropna()
+        if not p_ages.empty:
+            overview_dict["participant age mean (years)"] = float(p_ages.mean())
+            overview_dict["participant age std (years)"] = float(p_ages.std())
     overview = pd.Series(overview_dict)
 
     active_flags = [f for f in FLAGS if f in t.columns]
@@ -418,13 +495,13 @@ def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
     return rows
 
 
-def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE):
+def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, labels_all: pd.DataFrame = None):
     if load_bdf is None:
         raise RuntimeError("bdf_loader is unavailable; cannot read BDF files.")
     data_dir = Path(data_dir)
     out_dir = Path(out_dir)
 
-    labels = load_labels(data_dir)
+    labels = labels_all if labels_all is not None else load_labels(data_dir)
     if scope == "all":
         trials = labels
     elif scope == "balanced":
@@ -1065,7 +1142,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     labels_all = load_labels(data_dir)
-    features, _ = run_multimodal_pipeline(data_dir, out_dir, SCOPE)
+    features, _ = run_multimodal_pipeline(data_dir, out_dir, SCOPE, labels_all=labels_all)
     if features is None or features.empty:
         print("No trial features extracted. Check dataset paths and BDF files.")
         return
