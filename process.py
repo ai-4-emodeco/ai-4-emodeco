@@ -1,10 +1,10 @@
 """
-HABS Multimodal Guilt Pipeline (Cloud GPU Ready)
+HABS Multimodal Guilt Pipeline (Final Cloud GPU Ready Compilation)
 Executes:
 1. Participant & Trial reference tables (participant_id, day, start_marker + guilt flags)
 2. Guilt block, primary guilt, secondary guilt, first-in-secondary, and >=10s video filtering
 3. Trial-level Sweat (GSR) + 2s sliding-window EEG feature extraction
-4. Cross-modal Spearman correlation matrices & heatmap
+4. Cross-modal Spearman correlation matrices & heatmap visualization
 5. Subject-independent StratifiedGroupKFold predictability benchmarks (GSR vs. EEG vs. Combined)
 """
 
@@ -480,6 +480,10 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     verified_df = pd.DataFrame(verified_trials)
     verified_df.to_csv(out_dir / "participant_trials_verified_table.csv", index=False)
+    if not verified_df.empty:
+        verified_df[["participant_id", "day", "start_marker"]].to_csv(
+            out_dir / "participant_markers_only.csv", index=False
+        )
 
     final_df = pd.DataFrame(all_results)
     final_df.to_csv(out_dir / "guilt_multimodal_segmented_features.csv", index=False)
