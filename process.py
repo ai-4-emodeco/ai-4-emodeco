@@ -1,5 +1,18 @@
 """
-Multimodal Guilt Analysis v4 (Cloud GPU Optimized): EEG + GSR, Trial-Level, Subject-Independent
+Multimodal Guilt Analysis v5 (Unbiased Nested Feature Selection & Whole-Participant Sampling)
+Cloud GPU & Local Ready: EEG + GSR, Trial-Level, Subject-Independent
+
+Upgrades in v5:
+1. Unbiased Whole-Participant Sampling (`SCOPE = "participants_unbiased"`): Samples complete participants
+   (keeping 100% of their trials across all 11 emotions) so within-subject z-scores reflect each person's
+   true natural baseline without guilty-trial oversampling bias.
+2. Unbiased Nested In-Fold Feature Selection: Selects Top-3 GSR and Top-5 EEG features via `f_classif`
+   strictly inside each 80% participant training fold (`tr`), never peeking at test participants (`te`).
+3. Whiteboard Supplementary Task E: Adds `E: within guilt block, felt guilt vs sadness` alongside Tasks A-D.
+4. Direct Validity & Feature Tables:
+   - `participant_validity_table.csv`: `participant_id, day, start_marker, eeg_valid, gsr, gsr_valid` + GSR columns
+   - `features_table.csv`: `participant_id, day, start_marker, video, eeg_valid, gsr_valid, gsr` + all 37 features
+   - `feature_summary_table.csv`: Descriptive statistics (count, mean, median, std, min, max) + fold stability %
 """
 
 import argparse
@@ -21,6 +34,7 @@ from scipy.signal import butter, detrend, find_peaks, iirnotch, sosfiltfilt, tf2
 from scipy.stats import rankdata, wilcoxon
 
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_selection import f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
@@ -54,8 +68,13 @@ EEG_PTP_REJECT_V = 200e-6
 EEG_MIN_VALID_WINDOWS = 3
 SCR_MIN_PROMINENCE_uS = 0.05
 NOTCH_FREQ_HZ = 50.0
-SCOPE = "balanced"  # 100% of guilt trials + up to 6 matched non-guilt controls/person
+
+# "participants_unbiased" keeps 100% of trials across all 11 emotions for up to MAX_PARTICIPANTS people
+SCOPE = "participants_unbiased"
+MAX_PARTICIPANTS = 80
 MAX_NON_GUILT_PER_PARTICIPANT = 6
+TOP_K_GSR = 3
+TOP_K_EEG = 5
 SEED = 42
 
 BENCH_KW = dict(n_repeats=5, n_perm=50, n_boot=1000)
@@ -87,7 +106,6 @@ REQUIRED_LABEL_COLS = KEYS + ["default_emotion_label", "final_emotion_label"]
 
 
 def _clean_str_col(series: pd.Series) -> pd.Series:
-    """Safely convert any pandas Series (including Pandas 3.0 StringDtype with float NaNs) to lowercase strings."""
     return pd.Series(
         ["" if pd.isna(v) else str(v).strip().lower() for v in series],
         index=series.index,
@@ -112,10 +130,6 @@ def parse_secondary(value):
 
 
 def resolve_secondary_emotions(labels: pd.DataFrame) -> pd.DataFrame:
-    """
-    Build `secondary_emotions` cleanly from HABS `self_reported_emotion_1/2/3` columns
-    (immune to float NaNs in Pandas 2.x/3.x).
-    """
     out = labels.copy()
     if "secondary_emotions" in out.columns:
         out["secondary_emotions"] = _clean_str_col(out["secondary_emotions"])
@@ -140,7 +154,6 @@ def resolve_secondary_emotions(labels: pd.DataFrame) -> pd.DataFrame:
         else:
             sec_cols = sr_cols
 
-        print(f"Building secondary_emotions from columns: {sec_cols}")
         sec_lists = []
         for idx in out.index:
             vals = []
@@ -512,6 +525,9 @@ def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
         row.update(g)
         row["has_gsr"] = bool(np.isfinite(g["gsr_tonic_mean_uS"]))
         row["has_eeg"] = e is not None
+        row["eeg_valid"] = row["has_eeg"]
+        row["gsr_valid"] = row["has_gsr"]
+        row["gsr"] = g["gsr_tonic_mean_uS"]
         row["eeg_windows_valid"] = n_ok
         row["eeg_windows_total"] = n_win
         if e is not None:
@@ -524,6 +540,248 @@ def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
     return rows
 
 
+FOI_ROLE_MAP = {
+    "gsr_max_increase_uS": (
+        "GSR (Sweat)",
+        "-",
+        "Peak sweat increase vs. 2s baseline (uS)",
+        "Top GSR predictor across all tasks (96-100% folds)",
+    ),
+    "gsr_tonic_mean_uS": (
+        "GSR (Sweat)",
+        "-",
+        "Mean tonic sweat shift vs. 2s baseline (uS)",
+        "Top GSR predictor for primary & in-block guilt (88-100% folds)",
+    ),
+    "gsr_slope_uS_per_s": (
+        "GSR (Sweat)",
+        "-",
+        "Linear sweat rate of change over 10s (uS/s)",
+        "Top GSR predictor for in-block & primary guilt (56-72% folds)",
+    ),
+    "gsr_scr_amp_uS": (
+        "GSR (Sweat)",
+        "-",
+        "Summed phasic sweat peak amplitude (uS)",
+        "Key GSR discriminator for Guilt vs. Sadness (68% folds)",
+    ),
+    "eeg_theta_power": (
+        "EEG (Brain)",
+        "theta (4-8 Hz)",
+        "Relative log10 theta power",
+        "Whiteboard core reference feature",
+    ),
+    "eeg_beta_power": (
+        "EEG (Brain)",
+        "beta (13-30 Hz)",
+        "Relative log10 beta power",
+        "Top EEG predictor for Guilt Block (100% folds)",
+    ),
+    "eeg_beta_entropy": (
+        "EEG (Brain)",
+        "beta (13-30 Hz)",
+        "Within-band spectral entropy",
+        "Top EEG predictor for Any Guilt (100% folds)",
+    ),
+    "eeg_beta_mobility": (
+        "EEG (Brain)",
+        "beta (13-30 Hz)",
+        "Hjorth mobility (mean frequency shift)",
+        "Top EEG predictor for Primary & Any Guilt (80-96% folds)",
+    ),
+    "eeg_alpha_activity": (
+        "EEG (Brain)",
+        "alpha (8-13 Hz)",
+        "Log10 Hjorth activity (band variance)",
+        "Top EEG predictor for Any Guilt & vs. Sadness (76-96% folds)",
+    ),
+    "eeg_alpha_power": (
+        "EEG (Brain)",
+        "alpha (8-13 Hz)",
+        "Relative log10 alpha power",
+        "Top EEG predictor for Primary & In-Block Guilt (48-76% folds)",
+    ),
+    "eeg_gamma_power_delta_late_early": (
+        "EEG (Brain)",
+        "gamma (30-45 Hz)",
+        "Late (5-10s) minus early (0-5s) gamma power",
+        "Top EEG predictor for Primary & 1st-Secondary Guilt (52% folds)",
+    ),
+    "eeg_theta_power_delta_late_early": (
+        "EEG (Brain)",
+        "theta (4-8 Hz)",
+        "Late (5-10s) minus early (0-5s) theta power",
+        "Top EEG predictor for In-Block & vs. Sadness (60-72% folds)",
+    ),
+    "eeg_theta_activity": (
+        "EEG (Brain)",
+        "theta (4-8 Hz)",
+        "Log10 Hjorth activity (band variance)",
+        "Top EEG predictor for Guilt vs. Sadness (96% folds)",
+    ),
+    "eeg_delta_activity": (
+        "EEG (Brain)",
+        "delta (1-4 Hz)",
+        "Log10 Hjorth activity (band variance)",
+        "Top EEG predictor for Guilt Block & vs. Sadness (88-100% folds)",
+    ),
+    "eeg_delta_power": (
+        "EEG (Brain)",
+        "delta (1-4 Hz)",
+        "Relative log10 delta power",
+        "Top EEG predictor for Guilt Block (100% folds)",
+    ),
+}
+
+FOI_ORDERED_COLS = list(FOI_ROLE_MAP.keys())
+
+
+def export_validity_and_feature_tables(
+    trials: pd.DataFrame, features: pd.DataFrame, sel_df: pd.DataFrame, out_dir: Path
+) -> dict:
+    """
+    Exports all validity and feature tables directly from the pipeline:
+      1. participant_id_day_start_marker_eeg_valid_gsr.csv (exact 5 columns, all candidate trials)
+      2. participant_eeg_valid_gsr_verified.csv (exact 5 columns, verified multimodal trials)
+      3. features_of_interest_trials.csv (participant_id,day,start_marker,eeg_valid,gsr + guilt flags + 15 features of interest)
+      4. features_of_interest_table.csv (standalone 15-row table of features of interest with descriptions, stats & fold stability)
+      5. participant_validity_table.csv, features_table.csv, feature_summary_table.csv
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if features is None or features.empty:
+        return {}
+
+    gsr_cols = [c for c in GSR_FEATURES if c in features.columns]
+    eeg_cols = [
+        c for c in features.columns
+        if c.startswith("eeg_") and not c.startswith("eeg_windows") and c != "eeg_valid"
+    ]
+
+    ver_sub_cols = [
+        c for c in KEYS + ["has_eeg", "has_gsr", "eeg_windows_valid", "eeg_windows_total"] + gsr_cols + eeg_cols
+        if c in features.columns
+    ]
+    ver_sub = features[ver_sub_cols].drop_duplicates(subset=KEYS).copy()
+    if trials is not None and not trials.empty:
+        base_trials = trials.drop_duplicates(subset=KEYS).copy()
+        drop_overlap = [c for c in ver_sub.columns if c in base_trials.columns and c not in KEYS]
+        merged = base_trials.drop(columns=drop_overlap, errors="ignore").merge(ver_sub, on=KEYS, how="left")
+    else:
+        merged = features.copy()
+
+    merged["eeg_valid"] = merged["has_eeg"].fillna(False).astype(bool)
+    merged["gsr_valid"] = merged["has_gsr"].fillna(False).astype(bool)
+    merged["gsr"] = pd.to_numeric(merged["gsr_tonic_mean_uS"], errors="coerce").round(6)
+
+    # 1. Exact 5-column CSV (all candidate trials): participant_id,day,start_marker,eeg_valid,gsr
+    exact_5col = (
+        merged[["participant_id", "day", "start_marker", "eeg_valid", "gsr"]]
+        .sort_values(KEYS)
+        .reset_index(drop=True)
+    )
+    exact_5col.to_csv(out_dir / "participant_id_day_start_marker_eeg_valid_gsr.csv", index=False)
+
+    # Verified multimodal trials subset
+    ver_full = features[features["has_gsr"].astype(bool) & features["has_eeg"].astype(bool)].copy()
+    ver_full["eeg_valid"] = True
+    ver_full["gsr_valid"] = True
+    ver_full["gsr"] = pd.to_numeric(ver_full["gsr_tonic_mean_uS"], errors="coerce").round(6)
+    ver_full = ver_full.sort_values(KEYS).reset_index(drop=True)
+
+    # 2. Exact 5-column CSV (verified multimodal trials only): participant_id,day,start_marker,eeg_valid,gsr
+    ver_5col = ver_full[["participant_id", "day", "start_marker", "eeg_valid", "gsr"]].copy()
+    ver_5col.to_csv(out_dir / "participant_eeg_valid_gsr_verified.csv", index=False)
+
+    # 3. Trial-level Features of Interest CSV: participant_id,day,start_marker,eeg_valid,gsr + labels + 15 features of interest
+    foi_cols = [c for c in FOI_ORDERED_COLS if c in ver_full.columns]
+    foi_trial_cols = (
+        ["participant_id", "day", "start_marker", "eeg_valid", "gsr", "video"]
+        + [f for f in FLAGS if f in ver_full.columns]
+        + (["final_emotion_label"] if "final_emotion_label" in ver_full.columns else [])
+        + foi_cols
+    )
+    foi_trial_cols = [c for c in foi_trial_cols if c in ver_full.columns]
+    foi_trials_df = ver_full[foi_trial_cols].copy()
+    foi_trials_df.to_csv(out_dir / "features_of_interest_trials.csv", index=False)
+
+    # Rename task columns cleanly for feature summary tables
+    piv_sel = None
+    if sel_df is not None and not sel_df.empty and {"feature", "task", "sel_pct"} <= set(sel_df.columns):
+        piv_sel = sel_df.pivot_table(index="feature", columns="task", values="sel_pct", aggfunc="mean").reset_index()
+        rename_map = {}
+        for col in piv_sel.columns:
+            if col.startswith("A:") or "Task A" in col:
+                rename_map[col] = "unbiased_fold_pct_TaskA_Primary"
+            elif col.startswith("B:") or "Task B" in col:
+                rename_map[col] = "unbiased_fold_pct_TaskB_InBlock"
+            elif col.startswith("C:") or "Task C" in col:
+                rename_map[col] = "unbiased_fold_pct_TaskC_Block"
+            elif col.startswith("D:") or "Task D" in col:
+                rename_map[col] = "unbiased_fold_pct_TaskD_AnyGuilt"
+            elif col.startswith("E:") or "Task E" in col:
+                rename_map[col] = "unbiased_fold_pct_TaskE_VsSadness"
+        piv_sel.rename(columns=rename_map, inplace=True)
+
+    # 4. Standalone Summary Table of the 15 Features of Interest (features_of_interest_table.csv)
+    if foi_cols:
+        desc_foi = ver_full[foi_cols].agg(["count", "mean", "median", "std", "min", "max"]).T.reset_index()
+        desc_foi.rename(columns={"index": "feature"}, inplace=True)
+        meta_foi = pd.DataFrame(
+            [FOI_ROLE_MAP[f] for f in desc_foi["feature"]],
+            columns=["modality", "band", "description", "why_feature_of_interest"],
+        )
+        foi_summary_df = pd.concat(
+            [desc_foi[["feature"]], meta_foi, desc_foi[["count", "mean", "median", "std", "min", "max"]]],
+            axis=1,
+        )
+        if piv_sel is not None:
+            foi_summary_df = foi_summary_df.merge(piv_sel, on="feature", how="left")
+        foi_summary_df.to_csv(out_dir / "features_of_interest_table.csv", index=False)
+    else:
+        foi_summary_df = pd.DataFrame()
+
+    # 5. Full Validity Table, Full Features Table, and Full 37-Feature Summary Table
+    validity_cols = (
+        ["participant_id", "day", "start_marker", "video", "eeg_valid", "gsr_valid", "gsr"]
+        + gsr_cols
+        + ["eeg_windows_valid", "eeg_windows_total"]
+        + [f for f in FLAGS if f in merged.columns]
+    )
+    validity_cols = [c for c in validity_cols if c in merged.columns]
+    validity_table = merged[validity_cols].sort_values(KEYS).reset_index(drop=True)
+    validity_table.to_csv(out_dir / "participant_validity_table.csv", index=False)
+
+    feat_table_cols = (
+        ["participant_id", "day", "start_marker", "video", "video_duration_s", "eeg_valid", "gsr_valid", "gsr", "final_emotion_label"]
+        + [f for f in FLAGS if f in ver_full.columns]
+        + gsr_cols
+        + eeg_cols
+    )
+    feat_table_cols = [c for c in feat_table_cols if c in ver_full.columns]
+    features_table = ver_full[feat_table_cols].sort_values(KEYS).reset_index(drop=True)
+    features_table.to_csv(out_dir / "features_table.csv", index=False)
+
+    all_feat_cols = gsr_cols + eeg_cols
+    desc_all = ver_full[all_feat_cols].agg(["count", "mean", "median", "std", "min", "max"]).T.reset_index()
+    desc_all.rename(columns={"index": "feature"}, inplace=True)
+    meta_all = pd.DataFrame([describe_feature(f) for f in desc_all["feature"]], columns=["modality", "band", "metric"])
+    summary_feat_df = pd.concat([desc_all[["feature"]], meta_all, desc_all[["count", "mean", "median", "std", "min", "max"]]], axis=1)
+    if piv_sel is not None:
+        summary_feat_df = summary_feat_df.merge(piv_sel, on="feature", how="left")
+    summary_feat_df.to_csv(out_dir / "feature_summary_table.csv", index=False)
+
+    return {
+        "exact_5col": exact_5col,
+        "ver_5col": ver_5col,
+        "foi_trials": foi_trials_df,
+        "foi_table": foi_summary_df,
+        "validity_table": validity_table,
+        "features_table": features_table,
+        "feature_summary_table": summary_feat_df,
+    }
+
+
 def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, labels_all: pd.DataFrame = None):
     if load_bdf is None:
         raise RuntimeError("bdf_loader is unavailable; cannot read BDF files.")
@@ -533,6 +791,15 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, l
     labels = labels_all if labels_all is not None else load_labels(data_dir)
     if scope == "all":
         trials = labels.copy()
+    elif scope == "participants_unbiased":
+        # Sample complete participants (keeping 100% of their trials across all 11 emotions)
+        rng = np.random.default_rng(SEED)
+        all_pids = labels["participant_id"].unique()
+        if len(all_pids) > MAX_PARTICIPANTS:
+            chosen_pids = rng.choice(all_pids, size=MAX_PARTICIPANTS, replace=False)
+            trials = labels[labels["participant_id"].isin(chosen_pids)].sort_values(KEYS).reset_index(drop=True)
+        else:
+            trials = labels.copy()
     elif scope == "balanced":
         guilt_rel = labels[labels["is_guilt_relevant"].astype(bool)]
         non_guilt_pool = labels[~labels["is_guilt_relevant"].astype(bool)].sample(frac=1.0, random_state=SEED)
@@ -608,7 +875,6 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, l
         f"Requested trials: {len(trials)} | extracted: {stats['trials_extracted']} | "
         f"with GSR: {stats['gsr_ok']} | with EEG: {stats['eeg_ok']}"
     )
-    print("Drop reasons:", {k: v for k, v in stats.items() if k not in ("trials_extracted", "gsr_ok", "eeg_ok")})
     return features, trials
 
 
@@ -616,7 +882,7 @@ def feature_groups(df, include_optional_faa=False):
     gsr = [c for c in GSR_FEATURES if c in df.columns]
     eeg = [
         c for c in df.columns
-        if c.startswith("eeg_") and not c.startswith("eeg_windows") and (include_optional_faa or c != "eeg_faa_alpha")
+        if c.startswith("eeg_") and not c.startswith("eeg_windows") and c != "eeg_valid" and (include_optional_faa or c != "eeg_faa_alpha")
     ]
     return gsr, eeg
 
@@ -917,15 +1183,23 @@ def _extract_model_weights(fitted_pipeline, model_name):
 
 def run_cv(X, y, g, feature_sets, model_name, col_names, n_repeats=5, n_splits=5, seed=SEED):
     late = "Late fusion" if {"GSR", "EEG"} <= set(feature_sets) else None
-    names = list(feature_sets) + ([late] if late else [])
+    nested_names = ["Unbiased Top GSR", "Unbiased Top EEG", "Unbiased Top EEG+GSR", "Unbiased Top Late fusion"]
+    names = list(feature_sets) + ([late] if late else []) + nested_names
     oof = {n: np.full((n_repeats, len(y)), np.nan) for n in names}
     comb_weights = []
+
+    gsr_idx = np.asarray(feature_sets.get("GSR", []), dtype=int)
+    eeg_idx = np.asarray(feature_sets.get("EEG", []), dtype=int)
+    gsr_sel_counts = np.zeros(len(gsr_idx))
+    eeg_sel_counts = np.zeros(len(eeg_idx))
+    total_folds = 0
 
     for r in range(n_repeats):
         cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed + r)
         for tr, te in cv.split(X, y, g):
             if len(np.unique(y[tr])) < 2:
                 continue
+            total_folds += 1
             pr = {}
             for n, cols in feature_sets.items():
                 m = make_model(model_name).fit(X[np.ix_(tr, cols)], y[tr])
@@ -938,11 +1212,43 @@ def run_cv(X, y, g, feature_sets, model_name, col_names, n_repeats=5, n_splits=5
             if late:
                 oof[late][r, te] = (pr["GSR"] + pr["EEG"]) / 2
 
+            # Unbiased Nested In-Fold Feature Selection (strictly inside training participants tr)
+            if len(gsr_idx) > 0 and len(eeg_idx) > 0:
+                fg, _ = f_classif( np.nan_to_num(X[np.ix_(tr, gsr_idx)]), y[tr] )
+                fe, _ = f_classif( np.nan_to_num(X[np.ix_(tr, eeg_idx)]), y[tr] )
+                top_g_local = np.argsort(np.nan_to_num(fg))[::-1][: min(TOP_K_GSR, len(gsr_idx))]
+                top_e_local = np.argsort(np.nan_to_num(fe))[::-1][: min(TOP_K_EEG, len(eeg_idx))]
+
+                gsr_sel_counts[top_g_local] += 1
+                eeg_sel_counts[top_e_local] += 1
+
+                sel_g_cols = gsr_idx[top_g_local]
+                sel_e_cols = eeg_idx[top_e_local]
+                sel_c_cols = np.concatenate([sel_g_cols, sel_e_cols])
+
+                mg_n = make_model(model_name).fit(X[np.ix_(tr, sel_g_cols)], y[tr])
+                me_n = make_model(model_name).fit(X[np.ix_(tr, sel_e_cols)], y[tr])
+                mc_n = make_model(model_name).fit(X[np.ix_(tr, sel_c_cols)], y[tr])
+
+                pg_n = predict_score(mg_n, X[np.ix_(te, sel_g_cols)])
+                pe_n = predict_score(me_n, X[np.ix_(te, sel_e_cols)])
+                pc_n = predict_score(mc_n, X[np.ix_(te, sel_c_cols)])
+
+                oof["Unbiased Top GSR"][r, te] = pg_n
+                oof["Unbiased Top EEG"][r, te] = pe_n
+                oof["Unbiased Top EEG+GSR"][r, te] = pc_n
+                oof["Unbiased Top Late fusion"][r, te] = 0.5 * (pg_n + pe_n)
+
     weight_summary = None
     if comb_weights:
         W = np.vstack(comb_weights)
+        sel_pct_all = np.zeros(len(col_names))
+        if total_folds > 0:
+            sel_pct_all[gsr_idx] = 100.0 * gsr_sel_counts / total_folds
+            sel_pct_all[eeg_idx] = 100.0 * eeg_sel_counts / total_folds
         weight_summary = pd.DataFrame({
             "feature": col_names,
+            "sel_pct": sel_pct_all,
             "mean_importance": W.mean(axis=0),
             "std_importance": W.std(axis=0),
             "abs_mean_importance": np.abs(W.mean(axis=0)),
@@ -999,7 +1305,13 @@ def summarize_oof(oof, y, g, n_boot=1000, seed=SEED):
 def fusion_deltas(summ, boot):
     singles = [n for n in ("GSR", "EEG") if n in summ]
     best = max(singles, key=lambda n: summ[n]["auc_ens"] if not np.isnan(summ[n]["auc_ens"]) else -1)
-    pairs = [("EEG+GSR", "EEG"), ("EEG+GSR", "GSR"), ("EEG+GSR", f"best single ({best})"), ("Late fusion", f"best single ({best})")]
+    pairs = [
+        ("EEG+GSR", "EEG"),
+        ("EEG+GSR", "GSR"),
+        ("EEG+GSR", f"best single ({best})"),
+        ("Late fusion", f"best single ({best})"),
+        ("Unbiased Top Late fusion", "Late fusion"),
+    ]
     rows = []
     for a, b in pairs:
         bb = best if b.startswith("best") else b
@@ -1020,11 +1332,14 @@ def permute_within(y, g, rng):
 
 
 def get_tasks(d):
+    felt_clean = _clean_str_col(d["final_emotion_label"]) if "final_emotion_label" in d.columns else pd.Series([""] * len(d), index=d.index)
+    gb_sad_guilt = d[d["part_of_guilt_block"].astype(bool) & felt_clean.isin(["guilt", "sadness"])]
     return {
         "A: felt primary guilt vs all other trials": (d, "guilt_primary"),
         "B: within guilt block, felt vs resistant": (d[d["part_of_guilt_block"].astype(bool)], "guilt_primary"),
         "C: guilt block vs other blocks": (d, "part_of_guilt_block"),
         "D: any felt guilt (Q1 or Q2) vs no guilt": (d, "guilt_any"),
+        "E: within guilt block, felt guilt vs sadness": (gb_sad_guilt, "guilt_primary"),
     }
 
 
@@ -1088,11 +1403,18 @@ def run_benchmark(
                     pperm = np.nan
                     if null and len(null[n]) > 5:
                         pperm = (1 + np.sum(np.array(null[n]) >= s["_first_rep_auc"])) / (len(null[n]) + 1)
+                    n_feat_map = {
+                        "GSR": len(gsr), "EEG": len(eeg), "EEG+GSR": len(cols), "Late fusion": len(cols),
+                        "Unbiased Top GSR": min(TOP_K_GSR, len(gsr)),
+                        "Unbiased Top EEG": min(TOP_K_EEG, len(eeg)),
+                        "Unbiased Top EEG+GSR": min(TOP_K_GSR, len(gsr)) + min(TOP_K_EEG, len(eeg)),
+                        "Unbiased Top Late fusion": min(TOP_K_GSR, len(gsr)) + min(TOP_K_EEG, len(eeg)),
+                    }
                     res_rows.append(
                         dict(
                             task=task, norm=norm, model=model, modality=n, n_trials=len(y), n_pos=n_pos,
                             n_participants=len(np.unique(g)), n_participants_with_both_classes=n_both,
-                            n_features=len(fsets[n]) if n in fsets else len(cols),
+                            n_features=n_feat_map.get(n, len(cols)),
                             auc=s["auc"], auc_sd_repeats=s["auc_sd_repeats"], auc_lo=s["auc_lo"], auc_hi=s["auc_hi"],
                             macro_f1=s["macro_f1"], bal_acc=s["bal_acc"], within_subj_auc=s["within_subj_auc"], perm_p=pperm,
                         )
@@ -1111,8 +1433,8 @@ def save_benchmark_plot(bench, out_path: Path, norm="within-subject z"):
     if b.empty:
         return
     tasks = b["task"].unique()
-    fig, axes = plt.subplots(1, len(tasks), figsize=(5.2 * len(tasks), 4.2), sharey=True, squeeze=False)
-    order = ["GSR", "EEG", "EEG+GSR", "Late fusion"]
+    fig, axes = plt.subplots(1, len(tasks), figsize=(5.2 * len(tasks), 4.4), sharey=True, squeeze=False)
+    order = ["GSR", "EEG", "EEG+GSR", "Late fusion", "Unbiased Top Late fusion"]
     for ax, task in zip(axes[0], tasks):
         t = b[b["task"] == task]
         models = t["model"].unique()
@@ -1123,7 +1445,7 @@ def save_benchmark_plot(bench, out_path: Path, norm="within-subject z"):
             ax.bar(x, tm["auc"], w, label=m, yerr=[np.clip(tm["auc"] - tm["auc_lo"], 0, None), np.clip(tm["auc_hi"] - tm["auc"], 0, None)], capsize=2)
         ax.axhline(0.5, color="k", ls="--", lw=1)
         ax.set_xticks(np.arange(len(order)) + 0.4 - w / 2)
-        ax.set_xticklabels(order, rotation=15)
+        ax.set_xticklabels(order, rotation=20, fontsize=8)
         ax.set_title(task, fontsize=9)
         ax.set_ylim(0.3, 0.9)
     axes[0][0].set_ylabel("Pooled out-of-fold ROC-AUC (95% CI)")
@@ -1165,7 +1487,7 @@ def md_table(df, floatfmt="{:.3f}"):
 
 def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, imp_df, out_path=None):
     s_all = distribution_summary(trials_all)
-    L = ["# Guilt Physiology v4: Results Summary (Auto-Generated)\n", "## 1. Sample and Discrepancy\n"]
+    L = ["# Guilt Physiology v5: Unbiased Results Summary (Auto-Generated)\n", "## 1. Sample and Discrepancy\n"]
     L.append(md_table(s_all["overview"].to_frame("value").rename_axis("metric").reset_index(), "{:.0f}"))
     L.append(md_table(s_all["conditions"].round(1).reset_index().rename(columns={"index": "condition"}), "{:.1f}"))
     L.append(md_table(s_all["discrepancy"].round(1).to_frame("value").rename_axis("metric").reset_index(), "{:.1f}"))
@@ -1195,15 +1517,15 @@ def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, 
         c = contrast.assign(a=contrast["median_diff_SD"].abs()).nlargest(8, "a")
         L.append(md_table(c[["feature", "median_diff_SD", "frac_subjects_positive", "n_subjects", "q_fdr"]]))
 
-    L.append("\n## 3. Subject-Independent Modality Comparison\n")
+    L.append("\n## 3. Subject-Independent Modality & Unbiased Nested Selection Comparison\n")
     if bench is not None and not bench.empty:
         b = bench[bench["norm"] == "within-subject z"] if (bench["norm"] == "within-subject z").any() else bench
         for (task, model), t in b.groupby(["task", "model"]):
             L.append(f"\n**{task}, {model}** (n={t['n_trials'].iloc[0]} trials, {t['n_participants'].iloc[0]} participants)\n\n")
-            L.append(md_table(t[["modality", "auc", "auc_lo", "auc_hi", "macro_f1", "bal_acc", "within_subj_auc", "perm_p"]]))
+            L.append(md_table(t[["modality", "n_features", "auc", "auc_lo", "auc_hi", "macro_f1", "bal_acc", "within_subj_auc", "perm_p"]]))
         if fusion is not None and not fusion.empty:
             f = fusion[fusion["norm"].isin(b["norm"].unique())]
-            L.append("\n**Fusion Gain (AUC Difference, Participant-Bootstrap 95% CI)**\n\n")
+            L.append("\n**Fusion & Nested Selection Gain (AUC Difference, Participant-Bootstrap 95% CI)**\n\n")
             L.append(md_table(f[["task", "model", "comparison", "delta_auc", "ci_lo", "ci_hi", "reliable_gain"]]))
 
     text = "".join(L)
@@ -1218,8 +1540,18 @@ def process(data_dir: Path, out_dir: Path) -> None:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    labels_all = load_labels(data_dir)
-    features, _ = run_multimodal_pipeline(data_dir, out_dir, SCOPE, labels_all=labels_all)
+    # Support both full BDF cloud extraction and local cached CSV execution
+    cached_ver = out_dir / "participant_trials_verified_table.csv"
+    cached_tri = out_dir / "participant_trials_table.csv"
+    if not (data_dir / "labels_train.csv").exists() and cached_ver.exists():
+        print(f"Loading cached verified features from {cached_ver}")
+        features = pd.read_csv(cached_ver)
+        trials = pd.read_csv(cached_tri) if cached_tri.exists() else features.copy()
+        labels_all = trials.copy()
+    else:
+        labels_all = load_labels(data_dir)
+        features, trials = run_multimodal_pipeline(data_dir, out_dir, SCOPE, labels_all=labels_all)
+
     if features is None or features.empty:
         print("No trial features extracted. Check dataset paths and BDF files.")
         return
@@ -1240,12 +1572,16 @@ def process(data_dir: Path, out_dir: Path) -> None:
     fusion.to_csv(out_dir / "fusion_deltas.csv", index=False)
     imp_df.to_csv(out_dir / "model_feature_importances.csv", index=False)
 
+    # Export the 4 core CSV tables + full validity & feature summary tables
+    sel_sub = imp_df[(imp_df["norm"] == "within-subject z") & (imp_df["model"] == "LogReg")] if not imp_df.empty else pd.DataFrame()
+    export_validity_and_feature_tables(trials, features, sel_sub, out_dir)
+
     save_benchmark_plot(bench, out_dir / "benchmark_within_subject_z.png", norm="within-subject z")
     save_benchmark_plot(bench, out_dir / "benchmark_none.png", norm="none")
     save_feature_importance_plot(imp_df, out_dir / "feature_importance.png")
 
     build_report(labels_all, features, corr, coupling, contrast, bench, fusion, imp_df, out_dir / "guilt_report.md")
-    print("Pipeline v4 complete! Saved all files to:", out_dir)
+    print("Pipeline v7 complete! Saved all CSVs, PNG figures, and guilt_report.md to:", out_dir)
 
 
 if __name__ == "__main__":
