@@ -1,121 +1,40 @@
-# HABS Neuro-AI Hackathon
+# Guilt decoding from multimodal physiology
 
-**Build advanced AI models on real EEG data and contribute to the next generation of neurotechnology.**
+HABS Neuro-AI Hackathon, Université Paris-Saclay, November 2026.
 
-Université Paris-Saclay · 2–30 November 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
+Goal: find which physiological signals tell apart trials where participants felt guilt
+(or watched a guilt video) from their other trials.
 
-You write `process.py`. Run it on your own machine against data you download, or
-send it to one of our H100s when you want one. **The GPU is optional** — a lot of
-good work in this hackathon will never need it.
+The original hackathon README is kept in [README_original.md](README_original.md)
 
----
+## Who did what
 
-## 0 · Three accounts
+Every branch is merged into `main`. All per-trial tables share the keys
+`participant_id`, `day`, `start_marker`, so they can be joined.
 
-All free, all quick. Make them before anything else.
+| Person (branch) | Signals | Notebooks and scripts |
+|---|---|---|
+| Camille (`Camille`) | EEG | `starting_notebooks/00_session_selection.ipynb`, `01_preprocessing.ipynb`, `02_batch_processing.ipynb`, `03_feature_selection.ipynb`, `03_group_descriptive.ipynb`, `guilt_pipeline.py` |
+| Alina (`alina`) | ECG, skin conductance | `starting_notebooks/ECG_GSR/01_physio_eda.ipynb`, `02_physio_guilt_eda.ipynb`, `03_physio_features.ipynb`, `physio_vad.py` |
+| Xiaomeng (`XM`) | ECG, breathing | `starting_notebooks/ecg_features_v2.ipynb`, `resp_features_v2.ipynb`, `ecg_resp_parameters.ipynb`, `guilt_labels_analysis.ipynb` |
+| Gift (`gift`) | EEG, skin conductance (sweat) | `process.py` |
+| Team (all branches) | all of the above | `starting_notebooks/team/variable_relevance.ipynb`, `starting_notebooks/team/gift_gsr_features.py` |
 
-|   |   |
-| - | - |
-| [**GitHub**](https://github.com/signup) | Your team's code lives here, and it is what a GPU run is authorised against. |
-| [**Hugging Face**](https://huggingface.co/join) | Where you download the dataset from. |
-| **Slack** | Mentors, announcements, and where your team key comes back. We email you the invitation — there is no public join link. |
+Notes:
 
-## 1 · Setup, once
+- `team/gift_gsr_features.py` runs only the GSR part of Gift's `process.py` (her `extract_gsr_features`).
+  EEG in the team analysis comes from Camille's `eeg_features.csv`.
+- `team/variable_relevance.ipynb` ranks every team's variables against guilt reported and guilt video.
+  Conclusion: EEG, skin conductance and breathing rate are the most relevant; ECG adds little.
+- The test split in `splits.csv` is not used in any analysis.
 
-|   |   |
-| - | - |
-| **Copy this repo** | **Use this template** → *Create a new repository*. Call it anything, public or private. |
-| **Join Slack** | Accept the invitation we email you. Mentors, announcements and everyone else are there. Nothing to find: if it has not arrived, ask us. |
-| **DM `@HABS Bot` your repo** | Send your repo link, or `your-name/your-repo`. One message per team. Your **team key** and **results link** come back in that DM. Tell us even if you never plan to use a GPU: it is also how we know where your results belong. |
-| **Paste the key** | In [`.github/workflows/submit.yml`](.github/workflows/submit.yml), replace `PASTE-YOUR-TEAM-KEY-HERE`, keeping the quotes. Only needed for GPU runs. |
+## Order to run
 
-> **Do not rename or move the repository afterwards.** Your key is bound to its exact
-> address, so renaming it silently breaks GPU runs. If you must, tell `@HABS Bot` and
-> we will issue a new key.
+1. `starting_notebooks/00_session_selection.ipynb` (Camille): downloads the data, writes `splits.csv`
+2. EEG: Camille's `01` to `03` notebooks
+3. ECG + skin conductance: `starting_notebooks/ECG_GSR/01` to `03`
+4. XM: `ecg_features_v2.ipynb`, `resp_features_v2.ipynb`
+5. Gift GSR: `python starting_notebooks/team/gift_gsr_features.py`
+6. `starting_notebooks/team/variable_relevance.ipynb`
 
-## 2 · The data
-
-📖 **[DATASET.md](DATASET.md)** — 355 participants, three tasks, EEG with ECG, skin
-conductance, respiration, gaze and pupil size, plus trial labels.
-**Read it before you write anything.**
-
-|   |   |
-| - | - |
-| [`sample/`](sample) | P001, day 1 — already here. Enough to write code against. |
-| [🤗 the full dataset](https://huggingface.co/datasets/HABSteam/multimodal-eeg-emotion) | Pull what you want onto your own machine: one file, one folder, or all 351 GB. |
-| `/data` | The whole dataset, mounted read-only on the GPU. Nothing to download. |
-
-Access is per person. Open the dataset page with a Hugging Face account, accept
-the terms, and HABS approves your request — so ask early, not the night before.
-
-```bash
-pip install huggingface_hub && hf auth login
-
-hf download HABSteam/multimodal-eeg-emotion --repo-type dataset --local-dir ./data \
-    --include "CURATED/P001/*"                 # one participant
-#   --include "CURATED/*/*resting-state*"      # one task, everyone
-#   --include "*.csv"                          # the tables only
-#   (no --include)                             # everything, 351 GB
-```
-
-This download is for working on your own machine. A GPU run needs none of it —
-`/data` is already mounted there.
-
-## 3 · Your code
-
-[`process.py`](process.py) is the only file you have to change.
-
-```python
-def process(data_dir: Path, out_dir: Path) -> None:
-```
-
-We call it once. `data_dir` is the dataset root, read-only and identical for every
-team. Everything you write into `out_dir` is kept and is yours.
-
-Put dependencies in [`requirements.txt`](requirements.txt) — CUDA and PyTorch are
-already in the image. For examples and setup instructions, see the
-[starting notebooks](starting_notebooks/README.md).
-
-## 4 · Run it on your machine
-
-This is the normal way to work, and for many projects it is the only way you need.
-
-```bash
-pip install -r requirements.txt
-pip install "habs-hack[storage] @ git+https://github.com/HABS-BRAIN/habs-hack@main"
-
-habs run --data ./sample --out ./out
-```
-
-Same contract, no queue. Worth doing before every submission.
-
-## 5 · Run it on a GPU — optional
-
-Only if your work needs one: heavy training, or the whole 351 GB at once. Everything
-else belongs on your own machine, where the loop is faster anyway.
-
-**Actions** → **HABS** → **Run workflow**. That is the submission — pushing does not
-spend GPU time, so commit as often as you like. Jobs share a pool of H100s with every
-other team.
-
-|   |   |   |
-| - | - | - |
-| **build your image** | red here means `requirements.txt` | seconds |
-| **run on a GPU** | red here means your code; the log is your own output | minutes to an hour |
-
-
-## 6 · Your results
-
-Open them with your **results link**:
-
-- **[Azure Storage Explorer](https://azure.microsoft.com/products/storage/storage-explorer)**
-  → *Connect to a resource* → *Blob container* → *SAS URL* → paste.
-  `out/` holds a folder per job, `logs/` the full output.
-- or `export HABS_SAS='<your link>'`, then `habs status` · `habs watch` · `habs ls` ·
-  `habs logs` · `habs get`.
-
----
-
-**Stuck?** Contact your mentor on Slack.
-
-Good luck!
+Downloaded data (`sample/PREPROCESSED/P*` except P001, `data/`) is ignored by git.
