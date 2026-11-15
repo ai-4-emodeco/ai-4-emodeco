@@ -33,7 +33,7 @@ from scipy.signal import butter, find_peaks, sosfiltfilt
 from bdf_loader import uV_to_uS
 
 HERE = Path(__file__).resolve().parent
-MARKERS = pd.read_csv(HERE / "markers.csv")
+MARKERS = pd.read_csv(next(d / "markers.csv" for d in (HERE, HERE.parent) if (d / "markers.csv").is_file()))
 MARKER_NAME = dict(zip(MARKERS["Start Marker"], MARKERS["Emotion or task"]))
 END_MARKER = dict(zip(MARKERS["Start Marker"], MARKERS["End Marker"]))
 SHORT_NAME = {10000: "eyes open", 10002: "no blink", 10004: "eyes closed", 10006: "blink",
@@ -513,3 +513,81 @@ def rating_levels(trials: pd.DataFrame, col: str, n_levels: int = 3, min_n: int 
             return pd.Series(np.nan, index=s.index)
         return pd.qcut(s.rank(method="first"), n_levels, labels=False)
     return trials.groupby("participant_id")[col].transform(cut)
+
+
+# --------------------------------------------------------------------------- all sessions
+
+REPORTED = ["self_reported_emotion_1", "self_reported_emotion_2", "self_reported_emotion_3"]
+GSR_FLOOR_US = 1.0              # lowest value of the GSR calibration table: signal clamped below it
+
+
+def flag_flat_gsr(features: pd.DataFrame) -> pd.Series:
+    """Trials whose GSR sits at the calibration floor for the whole epoch (no usable skin conductance)."""
+    return (features.gsr_level <= GSR_FLOOR_US + 1e-9) & (features.gsr_max_delta == 0)
+
+
+def trial_labels(labels: pd.DataFrame, data_roots, source: str = "PREPROCESSED") -> pd.DataFrame:
+    """One row per (participant_id, day, start_marker): ratings, emotions and guilt columns.
+
+    `day` is the recording day from the metadata (see build_trial_index).
+    - guilt_video: the video was chosen to trigger guilt (default_emotion_label)
+    - guilt_rank: 1, 2 or 3 if guilt was among the reported emotions, else NaN
+    - guilt_reported: guilt reported at any rank
+    """
+    keys = ["participant_id", "day", "start_marker"]
+    lab = build_trial_index(labels, load_metadata_events(data_roots, source))
+    lab = lab.dropna(subset=["recording_day"]).drop(columns="day").rename(columns={"recording_day": "day"})
+    lab["day"] = lab["day"].astype(int)
+    lab = lab.drop_duplicates(keys, keep=False)
+    is_guilt = lab[REPORTED].eq("guilt")
+    lab["guilt_video"] = lab.default_emotion_label.eq("guilt")
+    lab["guilt_reported"] = is_guilt.any(axis=1)
+    lab["guilt_rank"] = np.where(lab.guilt_reported, is_guilt.to_numpy().argmax(axis=1) + 1, np.nan)
+    cols = keys + VAD + ["cohort", "video", "final_emotion_label", "default_emotion_label", *REPORTED,
+                         "guilt_video", "guilt_reported", "guilt_rank"]
+    return lab[cols].reset_index(drop=True)
+
+
+def all_session_features(data_dir, verbose: bool = True):
+    """Per-trial ECG/GSR features for every emotion-video BDF in data_dir (P*/), in memory.
+
+    Quality columns:
+    - ecg_valid: at least 80% of the HR window has valid beats (otherwise HR features are NaN)
+    - gsr_valid: the GSR is not stuck at the calibration floor (otherwise GSR features are NaN)
+    Returns (features, summary): one row per trial, one row per session with its status.
+    """
+    import gc
+
+    tables, summary = [], []
+    paths = sorted(Path(data_dir).glob("P*/*_task-emotion-video_multimodal.bdf"))
+    for i, bdf in enumerate(paths, 1):
+        info = recording_info(bdf)
+        try:
+            feats, _ = extract_trials(process_recording(bdf))
+            flat = flag_flat_gsr(feats)
+            feats.loc[flat, GSR_FEATURES] = np.nan
+            feats.insert(3, "ecg_valid", feats.hr_valid_frac >= 0.8)
+            feats.insert(4, "gsr_valid", ~flat)
+            tables.append(feats)
+            summary.append({"participant_id": info["participant_id"], "day": info["day"], "status": "ok",
+                            "trials": len(feats), "hr_missing": int(feats.hr_bpm.isna().sum()),
+                            "gsr_flat": int(flat.sum())})
+        except Exception as err:
+            summary.append({"participant_id": info["participant_id"], "day": info["day"],
+                            "status": f"error: {err!r}"})
+        gc.collect()
+        if verbose:
+            print(f"\r{i}/{len(paths)} {info['participant_id']} day {info['day']}: {summary[-1]['status']}", end="")
+    if verbose:
+        print()
+    features = pd.concat(tables, ignore_index=True)
+    return features, pd.DataFrame(summary)
+
+
+def add_labels(features: pd.DataFrame, labels: pd.DataFrame, data_roots) -> pd.DataFrame:
+    """Features joined with trial_labels (labelled trials only), plus within-participant z-scores (`_z`)."""
+    keys = ["participant_id", "day", "start_marker"]
+    trials = features.merge(trial_labels(labels, data_roots), on=keys, how="inner", validate="one_to_one")
+    for c in FEATURES:
+        trials[f"{c}_z"] = within_z(trials, [c])[c]
+    return trials
