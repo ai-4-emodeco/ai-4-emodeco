@@ -1,0 +1,23 @@
+column,unit,definition,justification
+participant_id,-,Participant identifier.,Key.
+day,-,Recording day (session) of the participant.,Key.
+start_marker,-,Code of the marker at the start of the video; identifies the trial within the session.,Key.
+eeg_valid,True / False,The trial has a full 10-s window and no large EEG artefact; features are missing otherwise.,Quality control.
+eeg_variance_z,z-score,Robust z-score of the trial's mean log EEG variance within the session; trials above 3 are excluded.,Quality control.
+eeg_total_power_frontal,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz, mean over the frontal channels.","Overall signal level, kept apart from the composition of the spectrum."
+eeg_total_power_central,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz, mean over the central channels.","Overall signal level, kept apart from the composition of the spectrum."
+eeg_total_power_posterior,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz, mean over the posterior channels (parietal + occipital).","Overall signal level, kept apart from the composition of the spectrum."
+eeg_rel_delta_frontal,log10 ratio,"Log10 of the share of the 1–30 Hz power in the delta band (1–4 Hz), frontal channels.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_delta_central,log10 ratio,"Log10 of the share of the 1–30 Hz power in the delta band (1–4 Hz), central channels.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_delta_posterior,log10 ratio,"Log10 of the share of the 1–30 Hz power in the delta band (1–4 Hz), posterior channels.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_theta_frontal,log10 ratio,"Log10 of the share of the 1–30 Hz power in the theta band (4–8 Hz), frontal channels.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_theta_central,log10 ratio,"Log10 of the share of the 1–30 Hz power in the theta band (4–8 Hz), central channels.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_theta_posterior,log10 ratio,"Log10 of the share of the 1–30 Hz power in the theta band (4–8 Hz), posterior channels.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_alpha_frontal,log10 ratio,"Log10 of the share of the 1–30 Hz power in the alpha band (8–13 Hz), frontal channels.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_alpha_central,log10 ratio,"Log10 of the share of the 1–30 Hz power in the alpha band (8–13 Hz), central channels.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_alpha_posterior,log10 ratio,"Log10 of the share of the 1–30 Hz power in the alpha band (8–13 Hz), posterior channels.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_beta_frontal,log10 ratio,"Log10 of the share of the 1–30 Hz power in the beta band (13–30 Hz), frontal channels.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_rel_beta_central,log10 ratio,"Log10 of the share of the 1–30 Hz power in the beta band (13–30 Hz), central channels.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_rel_beta_posterior,log10 ratio,"Log10 of the share of the 1–30 Hz power in the beta band (13–30 Hz), posterior channels.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_alpha_asymmetry,log10 ratio,Log10 alpha power (8–13 Hz) at F4 minus log10 alpha power at F3.,Classic marker of approach versus withdrawal motivation.
+eeg_theta_fz,log10 µV²/Hz,Log10 of the mean theta power (4–8 Hz) at Fz.,"Frontal midline theta, associated with conflict monitoring and self-evaluation."
