@@ -3,7 +3,6 @@ Multimodal Guilt Analysis v4 (Cloud GPU Optimized): EEG + GSR, Trial-Level, Subj
 """
 
 import argparse
-import json
 import os
 import re
 import sys
@@ -31,6 +30,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 for _candidate in [Path(__file__).resolve().parent / "starting_notebooks", Path(__file__).resolve().parent]:
     if _candidate.exists():
@@ -86,95 +86,95 @@ KEYS = ["participant_id", "day", "start_marker"]
 REQUIRED_LABEL_COLS = KEYS + ["default_emotion_label", "final_emotion_label"]
 
 
+def _clean_str_col(series: pd.Series) -> pd.Series:
+    """Safely convert any pandas Series (including Pandas 3.0 StringDtype with float NaNs) to lowercase strings."""
+    return pd.Series(
+        ["" if pd.isna(v) else str(v).strip().lower() for v in series],
+        index=series.index,
+        dtype=object,
+    )
+
+
 def parse_secondary(value):
-    if value is None or (isinstance(value, float) and np.isnan(value)):
+    if value is None or pd.isna(value):
         return []
     if isinstance(value, (list, tuple)):
-        return [str(e).strip().lower() for e in value if str(e).strip()]
+        return [str(e).strip().lower() for e in value if not pd.isna(e) and str(e).strip()]
     s = str(value).strip()
     if s.lower() in ("", "nan", "none", "[]"):
         return []
     s = s.strip("[]")
-    return [e.strip().strip("'\"").lower() for e in re.split(r"[,;|]", s) if e.strip().strip("'\"")]
-
-
-def resolve_secondary_emotions(labels: pd.DataFrame, data_dir: Path) -> pd.DataFrame:
-    """Auto-detect Questionnaire 2 / secondary emotion column(s) in labels_train.csv or _metadata.json."""
-    out = labels.copy()
-    print("labels_train.csv columns:", list(out.columns))
-
-    if "secondary_emotions" in out.columns:
-        return out
-
-    # 1. Check candidate column names in labels_train.csv
-    known_core = set(KEYS + ["video", "video_theme", "duration", "default_emotion_label", "final_emotion_label", "rating_valence", "rating_arousal"])
-    candidates = [
-        c for c in out.columns
-        if c not in known_core and any(
-            k in c.lower() for k in ("secondary", "other_emotion", "selected_emotion", "q2", "multi_emotion", "extra_emotion", "emotion_2", "self_report", "report", "emotion")
-        )
+    return [
+        e.strip().strip("'\"").lower()
+        for e in re.split(r"[,;|]", s)
+        if e.strip().strip("'\"").lower() not in ("", "nan", "none")
     ]
-    if candidates:
-        print(f"Mapping secondary_emotions from labels_train.csv column(s): {candidates}")
-        if len(candidates) == 1:
-            out["secondary_emotions"] = out[candidates[0]]
-        else:
-            out["secondary_emotions"] = (
-                out[candidates]
-                .astype(str)
-                .apply(lambda r: ",".join(v for v in r if v.lower() not in ("nan", "none", "")), axis=1)
-            )
+
+
+def resolve_secondary_emotions(labels: pd.DataFrame) -> pd.DataFrame:
+    """
+    Build `secondary_emotions` cleanly from HABS `self_reported_emotion_1/2/3` columns
+    (immune to float NaNs in Pandas 2.x/3.x).
+    """
+    out = labels.copy()
+    if "secondary_emotions" in out.columns:
+        out["secondary_emotions"] = _clean_str_col(out["secondary_emotions"])
         return out
 
-    # 2. Check per-day _metadata.json files if present
-    sec_map = {}
-    for (p_id, day), _ in out.groupby(["participant_id", "day"]):
-        for folder in ("CURATED", "PREPROCESSED"):
-            mpath = Path(data_dir) / folder / str(p_id) / f"{p_id}_day-{int(day)}_metadata.json"
-            if mpath.exists():
-                try:
-                    meta = json.loads(mpath.read_text(encoding="utf-8"))
-                    trials_meta = meta.get("trials") or meta.get("events") or meta.get("videos") or []
-                    if isinstance(trials_meta, list):
-                        for item in trials_meta:
-                            if not isinstance(item, dict):
-                                continue
-                            mk = item.get("start_marker") or item.get("marker")
-                            sec_val = (
-                                item.get("secondary_emotions")
-                                or item.get("secondary_emotion")
-                                or item.get("other_emotions")
-                                or item.get("selected_emotions")
-                                or item.get("q2")
-                            )
-                            if mk is not None and sec_val is not None:
-                                if isinstance(sec_val, list):
-                                    sec_val = ",".join(map(str, sec_val))
-                                sec_map[(str(p_id), int(day), float(mk))] = str(sec_val)
-                except Exception:
-                    pass
-                break
+    sr_cols = [
+        c for c in ["self_reported_emotion_1", "self_reported_emotion_2", "self_reported_emotion_3"]
+        if c in out.columns
+    ]
+    if sr_cols:
+        felt = _clean_str_col(out["final_emotion_label"])
+        cleaned_sr = {c: _clean_str_col(out[c]) for c in sr_cols}
 
-    if sec_map:
-        print(f"Recovered secondary_emotions for {len(sec_map)} trials from _metadata.json")
-        out["secondary_emotions"] = [
-            sec_map.get((str(r.participant_id), int(r.day), float(r.start_marker)), "")
-            for r in out.itertuples()
-        ]
+        if "self_reported_emotion_1" in cleaned_sr and len(sr_cols) >= 2:
+            s1 = cleaned_sr["self_reported_emotion_1"]
+            non_empty = (s1 != "") & (felt != "")
+            overlap_rate = (s1[non_empty] == felt[non_empty]).mean() if non_empty.any() else 0.0
+            if overlap_rate > 0.80:
+                sec_cols = [c for c in ["self_reported_emotion_2", "self_reported_emotion_3"] if c in cleaned_sr]
+            else:
+                sec_cols = sr_cols
+        else:
+            sec_cols = sr_cols
+
+        print(f"Building secondary_emotions from columns: {sec_cols}")
+        sec_lists = []
+        for idx in out.index:
+            vals = []
+            for c in sec_cols:
+                v = cleaned_sr[c].loc[idx]
+                if v not in ("", "nan", "none"):
+                    vals.append(v)
+            if "self_reported_emotion_1" in cleaned_sr and "self_reported_emotion_1" not in sec_cols:
+                v1 = cleaned_sr["self_reported_emotion_1"].loc[idx]
+                if v1 not in ("", "nan", "none") and v1 != felt.loc[idx] and v1 not in vals:
+                    vals.insert(0, v1)
+            sec_lists.append(",".join(vals))
+        out["secondary_emotions"] = pd.Series(sec_lists, index=out.index, dtype=object)
     else:
-        print("Note: No secondary_emotions column found; initializing empty secondary_emotions.")
-        out["secondary_emotions"] = ""
+        out["secondary_emotions"] = pd.Series([""] * len(out), index=out.index, dtype=object)
 
     return out
 
 
 def add_guilt_flags(labels: pd.DataFrame) -> pd.DataFrame:
     out = labels.copy()
-    intended = out["default_emotion_label"].astype(str).str.strip().str.lower()
-    felt = out["final_emotion_label"].astype(str).str.strip().str.lower()
+    intended = _clean_str_col(out["default_emotion_label"])
+    if "expected_emotion_label" in out.columns:
+        exp_lbl = _clean_str_col(out["expected_emotion_label"])
+        intended = pd.Series(
+            [a if a != "" else b for a, b in zip(intended, exp_lbl)],
+            index=out.index,
+            dtype=object,
+        )
+    felt = _clean_str_col(out["final_emotion_label"])
     sec = out["secondary_emotions"].map(parse_secondary)
-    out["part_of_guilt_block"] = intended.eq("guilt")
-    out["guilt_primary"] = felt.eq("guilt")
+
+    out["part_of_guilt_block"] = intended == "guilt"
+    out["guilt_primary"] = felt == "guilt"
     out["guilt_secondary"] = sec.map(lambda l: "guilt" in l)
     out["guilt_first_in_secondary"] = sec.map(lambda l: len(l) > 0 and l[0] == "guilt")
     out["guilt_any"] = out["guilt_primary"] | out["guilt_secondary"]
@@ -194,9 +194,13 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
         raise KeyError(f"labels_train.csv is missing columns: {missing}")
 
     labels = labels.dropna(subset=KEYS + ["final_emotion_label"]).copy()
-    labels["day"] = pd.to_numeric(labels["day"]).astype(int)
-    labels["start_marker"] = pd.to_numeric(labels["start_marker"])
-    labels = resolve_secondary_emotions(labels, data_dir)
+    labels["participant_id"] = _clean_str_col(labels["participant_id"]).str.upper()
+    labels["day"] = pd.to_numeric(labels["day"], errors="coerce").astype(int)
+    labels["start_marker"] = pd.to_numeric(labels["start_marker"], errors="coerce")
+    if "end_marker" in labels.columns:
+        labels["end_marker"] = pd.to_numeric(labels["end_marker"], errors="coerce")
+
+    labels = resolve_secondary_emotions(labels)
     labels = add_guilt_flags(labels)
 
     videos_path = data_dir / "videos" / "videos.csv"
@@ -204,8 +208,9 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
         vmeta = pd.read_csv(videos_path)
         if "video" in vmeta.columns:
             vmeta = vmeta.drop_duplicates(subset=["video"]).set_index("video")
-            if "duration" not in labels.columns and "duration" in vmeta.columns:
-                labels["duration"] = labels["video"].map(vmeta["duration"])
+            for dur_col in ("duration", "duration_s", "length", "video_duration"):
+                if "duration" not in labels.columns and dur_col in vmeta.columns:
+                    labels["duration"] = labels["video"].map(vmeta[dur_col])
             if "video_theme" not in labels.columns and "video_theme" in vmeta.columns:
                 labels["video_theme"] = labels["video"].map(vmeta["video_theme"])
 
@@ -213,13 +218,19 @@ def load_labels(data_dir: Path, min_duration: float = TRIAL_MIN_S) -> pd.DataFra
     if part_path.exists():
         pmeta = pd.read_csv(part_path, na_values=["TESTSUBJECT"])
         if "participant_id" in pmeta.columns:
-            demo_cols = [c for c in ["participant_id", "cohort", "age", "gender", "sex"] if c in pmeta.columns]
-            pmeta = pmeta[demo_cols].drop_duplicates(subset=["participant_id"])
-            labels = labels.merge(pmeta, on="participant_id", how="left")
+            pmeta["participant_id"] = _clean_str_col(pmeta["participant_id"]).str.upper()
+            new_cols = ["participant_id"] + [
+                c for c in ["cohort", "age", "gender", "sex"]
+                if c in pmeta.columns and c not in labels.columns
+            ]
+            if len(new_cols) > 1:
+                pmeta = pmeta[new_cols].drop_duplicates(subset=["participant_id"])
+                labels = labels.merge(pmeta, on="participant_id", how="left")
 
     if "duration" in labels.columns:
         labels["duration"] = pd.to_numeric(labels["duration"], errors="coerce")
-        labels = labels[labels["duration"] >= min_duration].copy()
+        if labels["duration"].notna().any():
+            labels = labels[labels["duration"] >= min_duration].copy()
 
     if labels.duplicated(KEYS).any():
         labels = labels.drop_duplicates(KEYS)
@@ -245,20 +256,20 @@ def distribution_summary(trials: pd.DataFrame) -> dict:
     cond = pd.DataFrame(
         {
             "n_trials": [int(t[f].sum()) for f in active_flags],
-            "pct_of_trials": [100 * t[f].mean() for f in active_flags],
-            "n_participants_with_>=1": [t.loc[t[f], "participant_id"].nunique() for f in active_flags],
+            "pct_of_trials": [100 * float(t[f].mean()) for f in active_flags],
+            "n_participants_with_>=1": [int(t.loc[t[f].astype(bool), "participant_id"].nunique()) for f in active_flags],
         },
         index=active_flags,
     )
 
-    block = t[t["part_of_guilt_block"]]
+    block = t[t["part_of_guilt_block"].astype(bool)]
     nb = len(block)
     disc = {}
     if nb:
         felt = int(block["guilt_primary"].sum())
-        sec_only = int((~block["guilt_primary"] & block["guilt_secondary"]).sum())
-        resistant = int((~block["guilt_primary"] & ~block["guilt_secondary"]).sum())
-        outside = int((~t["part_of_guilt_block"] & t["guilt_primary"]).sum())
+        sec_only = int((~block["guilt_primary"].astype(bool) & block["guilt_secondary"].astype(bool)).sum())
+        resistant = int((~block["guilt_primary"].astype(bool) & ~block["guilt_secondary"].astype(bool)).sum())
+        outside = int((~t["part_of_guilt_block"].astype(bool) & t["guilt_primary"].astype(bool)).sum())
         disc = {
             "guilt-block trials": nb,
             "felt as primary guilt (Q1)": felt,
@@ -275,10 +286,10 @@ def distribution_summary(trials: pd.DataFrame) -> dict:
         )
     disc = pd.Series(disc, dtype=float)
 
-    ct = pd.crosstab(t["part_of_guilt_block"], t["guilt_primary"])
+    ct = pd.crosstab(t["part_of_guilt_block"].astype(bool), t["guilt_primary"].astype(bool))
     phi = np.nan
     if ct.shape == (2, 2):
-        a, b, c, d = ct.iloc[0, 0], ct.iloc[0, 1], ct.iloc[1, 0], ct.iloc[1, 1]
+        a, b, c, d = float(ct.iloc[0, 0]), float(ct.iloc[0, 1]), float(ct.iloc[1, 0]), float(ct.iloc[1, 1])
         den = np.sqrt((a + b) * (c + d) * (a + c) * (b + d))
         phi = (a * d - b * c) / den if den else np.nan
 
@@ -287,15 +298,18 @@ def distribution_summary(trials: pd.DataFrame) -> dict:
 
 def build_participant_trial_table(trials: pd.DataFrame, out_dir: Path):
     meta_cols = [
-        "video", "video_theme", "duration", "cohort", "age", "gender", "sex",
-        "default_emotion_label", "final_emotion_label", "secondary_emotions",
+        "end_marker", "video", "video_theme", "duration", "cohort", "age", "gender", "sex",
+        "default_emotion_label", "expected_emotion_label", "final_emotion_label",
+        "self_reported_emotion_1", "self_reported_emotion_2", "self_reported_emotion_3",
+        "secondary_emotions",
     ]
-    cols = [c for c in KEYS + meta_cols + FLAGS + ["rating_valence", "rating_arousal"] if c in trials.columns]
+    rating_cols = ["rating_valence", "rating_arousal", "rating_dominance", "flagged_outliers"]
+    cols = [c for c in KEYS + meta_cols + FLAGS + rating_cols if c in trials.columns]
     table = trials[cols].sort_values(KEYS).reset_index(drop=True)
 
     summary = table.groupby(["participant_id", "day"], as_index=False).agg(
         n_trials=("start_marker", "count"),
-        start_markers=("start_marker", lambda x: ",".join(map(str, x))),
+        start_markers=("start_marker", lambda x: ",".join(str(int(v)) if pd.notna(v) else "" for v in x)),
         n_guilt_block=("part_of_guilt_block", "sum"),
         n_guilt_primary=("guilt_primary", "sum"),
         n_guilt_secondary=("guilt_secondary", "sum"),
@@ -470,7 +484,20 @@ def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
         if hit.empty:
             stats["marker_not_found"] += 1
             continue
-        t0 = int(round(float(hit.iloc[0]) * fs))
+        start_s = float(hit.iloc[0])
+
+        clip_dur_s = np.nan
+        if "end_marker" in trial and pd.notna(trial["end_marker"]):
+            end_hit = events.loc[
+                (events["code"] == trial["end_marker"]) & (events["time"] > start_s), "time"
+            ]
+            if not end_hit.empty:
+                clip_dur_s = float(end_hit.iloc[0]) - start_s
+                if clip_dur_s < TRIAL_MIN_S - 0.25:
+                    stats["short_trial_under_10s"] += 1
+                    continue
+
+        t0 = int(round(start_s * fs))
         t1 = t0 + int(round(ANALYSIS_S * fs))
         if t0 < 0 or t1 > eeg_v.shape[1] or t1 > len(gsr):
             stats["beyond_recording"] += 1
@@ -480,6 +507,8 @@ def process_recording(eeg_v, gsr, fs, events, day_trials, eeg_names, stats):
         e, n_ok, n_win = eeg_trial_features(eeg_v, fs, t0, t1, eeg_names)
 
         row = trial.to_dict()
+        if not np.isnan(clip_dur_s):
+            row["video_duration_s"] = clip_dur_s
         row.update(g)
         row["has_gsr"] = bool(np.isfinite(g["gsr_tonic_mean_uS"]))
         row["has_eeg"] = e is not None
@@ -503,26 +532,23 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, l
 
     labels = labels_all if labels_all is not None else load_labels(data_dir)
     if scope == "all":
-        trials = labels
+        trials = labels.copy()
     elif scope == "balanced":
-        guilt_rel = labels[labels["is_guilt_relevant"]]
-        non_guilt = (
-            labels[~labels["is_guilt_relevant"]]
-            .groupby("participant_id", group_keys=False)
-            .apply(lambda g: g.sample(n=min(len(g), MAX_NON_GUILT_PER_PARTICIPANT), random_state=SEED))
-        )
-        trials = pd.concat([guilt_rel, non_guilt]).sort_values(KEYS).reset_index(drop=True)
+        guilt_rel = labels[labels["is_guilt_relevant"].astype(bool)]
+        non_guilt_pool = labels[~labels["is_guilt_relevant"].astype(bool)].sample(frac=1.0, random_state=SEED)
+        non_guilt = non_guilt_pool.groupby("participant_id", as_index=False).head(MAX_NON_GUILT_PER_PARTICIPANT)
+        trials = pd.concat([guilt_rel, non_guilt], ignore_index=True).sort_values(KEYS).reset_index(drop=True)
     else:
-        trials = labels[labels["is_guilt_relevant"]].copy()
+        trials = labels[labels["is_guilt_relevant"].astype(bool)].copy()
 
     build_participant_trial_table(trials, out_dir)
 
     stats, rows, printed_scale = Counter(), [], False
     for p_id, p_df in trials.groupby("participant_id"):
         for day, day_df in p_df.groupby("day"):
-            bdf_path = data_dir / "CURATED" / p_id / f"{p_id}_day-{int(day)}_task-emotion-video_multimodal.bdf"
+            bdf_path = data_dir / "CURATED" / str(p_id) / f"{p_id}_day-{int(day)}_task-emotion-video_multimodal.bdf"
             if not bdf_path.exists():
-                alt_path = data_dir / "PREPROCESSED" / p_id / f"{p_id}_day-{int(day)}_task-emotion-video_multimodal.bdf"
+                alt_path = data_dir / "PREPROCESSED" / str(p_id) / f"{p_id}_day-{int(day)}_task-emotion-video_multimodal.bdf"
                 bdf_path = alt_path if alt_path.exists() else bdf_path
             if not bdf_path.exists():
                 stats["missing_bdf"] += len(day_df)
@@ -531,9 +557,13 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, l
             try:
                 raw, data_df, channels = load_bdf(bdf_path)
                 fs = float(raw.info["sfreq"])
-                eeg_cols = channels.loc[channels["mne_type"] == "eeg", "bdf_label"].tolist()
+                mne_type_str = _clean_str_col(channels["mne_type"]) if "mne_type" in channels.columns else pd.Series([""] * len(channels), index=channels.index)
+                mod_str = _clean_str_col(channels["modality"]) if "modality" in channels.columns else pd.Series([""] * len(channels), index=channels.index)
+                lbl_str = _clean_str_col(channels["bdf_label"])
+
+                eeg_cols = channels.loc[mne_type_str == "eeg", "bdf_label"].tolist()
                 gsr_rows = channels.loc[
-                    channels["modality"].astype(str).str.lower().isin(["gsr", "eda", "sc"]),
+                    mod_str.isin(["gsr", "eda", "sc"]) | lbl_str.str.contains("gsr|eda"),
                     "bdf_label",
                 ]
                 if gsr_rows.empty or not eeg_cols:
@@ -569,11 +599,16 @@ def run_multimodal_pipeline(data_dir: Path, out_dir: Path, scope: str = SCOPE, l
     out_dir.mkdir(parents=True, exist_ok=True)
     features.to_csv(out_dir / "guilt_trial_level_features.csv", index=False)
 
-    if not features.empty:
-        verified_df = features[features["has_gsr"] & features["has_eeg"]].copy()
+    if not features.empty and "has_gsr" in features.columns and "has_eeg" in features.columns:
+        verified_df = features[features["has_gsr"].astype(bool) & features["has_eeg"].astype(bool)].copy()
         verified_df.to_csv(out_dir / "participant_trials_verified_table.csv", index=False)
         verified_df[KEYS].drop_duplicates().to_csv(out_dir / "participant_markers_only.csv", index=False)
 
+    print(
+        f"Requested trials: {len(trials)} | extracted: {stats['trials_extracted']} | "
+        f"with GSR: {stats['gsr_ok']} | with EEG: {stats['eeg_ok']}"
+    )
+    print("Drop reasons:", {k: v for k, v in stats.items() if k not in ("trials_extracted", "gsr_ok", "eeg_ok")})
     return features, trials
 
 
@@ -595,8 +630,12 @@ def describe_feature(f):
 
 def zscore_within_participant(df, cols, group="participant_id", min_n=2):
     g = df.groupby(group)[cols]
-    z = (df[cols] - g.transform("mean")) / g.transform("std").replace(0, np.nan)
-    z[df.groupby(group)[cols[0]].transform("count") < min_n] = np.nan
+    means = g.transform("mean")
+    stds = g.transform("std").replace(0, np.nan)
+    z = (df[cols] - means) / stds
+    counts = df.groupby(group)[cols[0]].transform("count")
+    z = z.copy()
+    z.loc[counts < min_n, :] = np.nan
     return z
 
 
@@ -624,7 +663,9 @@ def _col_corr(Rm, t):
 
 
 def complete_case(df, cols):
-    return df[df["has_gsr"] & df["has_eeg"]].dropna(subset=cols).reset_index(drop=True)
+    if df.empty or "has_gsr" not in df.columns or "has_eeg" not in df.columns:
+        return pd.DataFrame()
+    return df[df["has_gsr"].astype(bool) & df["has_eeg"].astype(bool)].dropna(subset=cols).reset_index(drop=True)
 
 
 def correlation_analysis(features, targets=FLAGS, within_subject=True, n_boot=2000, min_class=5, seed=SEED):
@@ -660,8 +701,16 @@ def correlation_analysis(features, targets=FLAGS, within_subject=True, n_boot=20
             boots[b] = _col_corr(R[ix], T[ix])
 
         nb = int((~np.isnan(boots[:, 0])).sum())
-        lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0) if nb > 0 else (np.full(len(cols), np.nan), np.full(len(cols), np.nan))
-        p = 2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1)) if nb > 0 else np.ones(len(cols))
+        lo, hi = (
+            np.nanpercentile(boots, [2.5, 97.5], axis=0)
+            if nb > 0
+            else (np.full(len(cols), np.nan), np.full(len(cols), np.nan))
+        )
+        p = (
+            2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1))
+            if nb > 0
+            else np.ones(len(cols))
+        )
         for j, f in enumerate(cols):
             mod, band, metric = describe_feature(f)
             rows.append(
@@ -715,8 +764,16 @@ def cross_modal_eeg_gsr_coupling(features, within_subject=True, n_boot=1000, see
                 ix = np.concatenate([idx_by[i] for i in rng.integers(0, len(uniq), len(uniq))])
                 boots[b] = _col_corr(R_eeg[ix], t_vec[ix])
             nb = int((~np.isnan(boots[:, 0])).sum())
-            lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0) if nb > 0 else (np.full(len(eeg), np.nan), np.full(len(eeg), np.nan))
-            p = 2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1)) if nb > 0 else np.ones(len(eeg))
+            lo, hi = (
+                np.nanpercentile(boots, [2.5, 97.5], axis=0)
+                if nb > 0
+                else (np.full(len(eeg), np.nan), np.full(len(eeg), np.nan))
+            )
+            p = (
+                2 * np.minimum(((boots <= 0).sum(0) + 1) / (nb + 1), ((boots >= 0).sum(0) + 1) / (nb + 1))
+                if nb > 0
+                else np.ones(len(eeg))
+            )
             for j, e_col in enumerate(eeg):
                 _, band, metric = describe_feature(e_col)
                 rows.append(
@@ -737,36 +794,39 @@ def within_subject_contrast(features, target="guilt_primary", min_each=2, min_su
     gsr, eeg = feature_groups(features, include_optional_faa=False)
     cols = gsr + eeg
     d = complete_case(features, cols)
-    if d.empty:
+    if d.empty or target not in d.columns:
         return pd.DataFrame()
-    Z = zscore_within_participant(d, cols)
-    Z[["participant_id", target]] = d[["participant_id", target]]
+    Z = zscore_within_participant(d, cols).copy()
+    Z["participant_id"] = d["participant_id"].values
+    Z[target] = d[target].astype(int).values
     Z = Z.dropna(subset=cols)
     if Z.empty:
         return pd.DataFrame()
-    Z[target] = Z[target].astype(int)
 
     cnt = Z.groupby(["participant_id", target]).size().unstack(fill_value=0)
-    good = cnt.index[(cnt.get(1, 0) >= min_each) & (cnt.get(0, 0) >= min_each)]
-    m = Z.groupby(["participant_id", target])[cols].mean()
+    if 0 not in cnt.columns or 1 not in cnt.columns:
+        return pd.DataFrame()
+    good = cnt.index[(cnt[1] >= min_each) & (cnt[0] >= min_each)]
+    if len(good) < min_subjects:
+        return pd.DataFrame()
 
+    m = Z.groupby(["participant_id", target])[cols].mean()
+    diff = m.xs(1, level=1).loc[good] - m.xs(0, level=1).loc[good]
     rows = []
-    if len(good) >= min_subjects:
-        diff = m.xs(1, level=1).loc[good] - m.xs(0, level=1).loc[good]
-        for f in cols:
-            v = diff[f].to_numpy()
-            try:
-                p = wilcoxon(v).pvalue
-            except ValueError:
-                p = np.nan
-            mod, band, metric = describe_feature(f)
-            rows.append(
-                dict(
-                    target=target, feature=f, modality=mod, band=band, metric=metric,
-                    median_diff_SD=np.median(v), frac_subjects_positive=(v > 0).mean(),
-                    n_subjects=len(v), p_wilcoxon=p,
-                )
+    for f in cols:
+        v = diff[f].to_numpy()
+        try:
+            p = wilcoxon(v).pvalue
+        except ValueError:
+            p = np.nan
+        mod, band, metric = describe_feature(f)
+        rows.append(
+            dict(
+                target=target, feature=f, modality=mod, band=band, metric=metric,
+                median_diff_SD=np.median(v), frac_subjects_positive=(v > 0).mean(),
+                n_subjects=len(v), p_wilcoxon=p,
             )
+        )
     tbl = pd.DataFrame(rows)
     if not tbl.empty:
         tbl["q_fdr"] = bh_fdr(tbl["p_wilcoxon"].to_numpy())
@@ -776,6 +836,21 @@ def within_subject_contrast(features, target="guilt_primary", min_each=2, min_su
 def top_features(tbl, target, k_gsr=4, k_eeg=8):
     t = tbl[tbl["target"] == target]
     return pd.concat([t[t["modality"] == "GSR"].nlargest(k_gsr, "abs_rho"), t[t["modality"] == "EEG"].nlargest(k_eeg, "abs_rho")])
+
+
+def _build_heatmap_annot(rho_df: pd.DataFrame, q_df: pd.DataFrame) -> np.ndarray:
+    rv = rho_df.to_numpy(dtype=float)
+    qv = q_df.to_numpy(dtype=float)
+    annot = np.empty(rv.shape, dtype=object)
+    for i in range(rv.shape[0]):
+        for j in range(rv.shape[1]):
+            r_val, q_val = rv[i, j], qv[i, j]
+            if np.isnan(r_val):
+                annot[i, j] = ""
+            else:
+                star = "**" if (not np.isnan(q_val) and q_val < 0.01) else ("*" if (not np.isnan(q_val) and q_val < 0.05) else "")
+                annot[i, j] = f"{r_val:.2f}{star}"
+    return annot
 
 
 def save_corr_heatmap(tbl, out_path: Path, title="Spearman rho (within-subject z; * q<.05, ** q<.01)"):
@@ -788,8 +863,7 @@ def save_corr_heatmap(tbl, out_path: Path, title="Spearman rho (within-subject z
         key=lambda f: (list(BANDS).index(f.split("_")[1]) if f.split("_")[1] in BANDS else 99, f),
     )
     rho, q = rho.loc[order], q.loc[order]
-    stars = q.map(lambda v: "**" if v < 0.01 else "*" if v < 0.05 else "")
-    annot = rho.round(2).astype(str) + stars
+    annot = _build_heatmap_annot(rho, q)
     fig, ax = plt.subplots(figsize=(8, 0.28 * len(order) + 1.8))
     sns.heatmap(rho, cmap="coolwarm", center=0, annot=annot, fmt="", linewidths=0.4, cbar_kws={"label": "Spearman rho"}, ax=ax, annot_kws={"fontsize": 7})
     ax.set_title(title, fontsize=10)
@@ -808,8 +882,7 @@ def save_coupling_heatmap(coupling_tbl, out_path: Path):
     q = sub.pivot(index="eeg_feature", columns="gsr_feature", values="q_fdr")
     order = sorted(rho.index, key=lambda f: (list(BANDS).index(f.split("_")[1]) if f.split("_")[1] in BANDS else 99, f))
     rho, q = rho.loc[order], q.loc[order]
-    stars = q.map(lambda v: "**" if v < 0.01 else "*" if v < 0.05 else "")
-    annot = rho.round(2).astype(str) + stars
+    annot = _build_heatmap_annot(rho, q)
     fig, ax = plt.subplots(figsize=(9, 0.28 * len(order) + 2.0))
     sns.heatmap(rho, cmap="coolwarm", center=0, annot=annot, fmt="", linewidths=0.4, cbar_kws={"label": "Spearman rho"}, ax=ax, annot_kws={"fontsize": 7})
     ax.set_title("Cross-Modal Coupling: EEG Oscillations vs. Autonomic Sweat (GSR)", fontsize=10)
@@ -949,7 +1022,7 @@ def permute_within(y, g, rng):
 def get_tasks(d):
     return {
         "A: felt primary guilt vs all other trials": (d, "guilt_primary"),
-        "B: within guilt block, felt vs resistant": (d[d["part_of_guilt_block"]], "guilt_primary"),
+        "B: within guilt block, felt vs resistant": (d[d["part_of_guilt_block"].astype(bool)], "guilt_primary"),
         "C: guilt block vs other blocks": (d, "part_of_guilt_block"),
         "D: any felt guilt (Q1 or Q2) vs no guilt": (d, "guilt_any"),
     }
@@ -963,12 +1036,16 @@ def run_benchmark(
     cols = gsr + eeg
     base = complete_case(features, cols)
     res_rows, fus_rows, imp_rows = [], [], []
+    if base.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     for norm in norms:
         d = base.copy()
         if norm == "within-subject z":
             d[cols] = zscore_within_participant(d, cols)
             d = d.dropna(subset=cols).reset_index(drop=True)
+        if d.empty:
+            continue
 
         for task, (td, target) in get_tasks(d).items():
             if target not in td.columns or td.empty:
@@ -1098,7 +1175,7 @@ def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, 
         L.append(
             f"\nFeature-extracted trials: {len(features)}; with usable GSR: {int(features['has_gsr'].sum())}; "
             f"with usable EEG: {int(features['has_eeg'].sum())}; both: "
-            f"{int((features['has_gsr'] & features['has_eeg']).sum())}.\n"
+            f"{int((features['has_gsr'].astype(bool) & features['has_eeg'].astype(bool)).sum())}.\n"
         )
 
     L.append("\n## 2. Feature-Condition Associations (Within-Subject Z, Cluster Bootstrap, BH-FDR)\n")
