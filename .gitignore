@@ -5,3 +5,8 @@ __pycache__/
 
 # Local dataset downloads
 data/
+
+# Local dataset downloads (only the P001 sample is tracked)
+sample/PREPROCESSED/*
+!sample/PREPROCESSED/P001/
+sample/labels_train.csv
