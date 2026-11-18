@@ -40,7 +40,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.neighbors import NearestCentroid
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
@@ -1535,6 +1537,408 @@ def build_report(trials_all, features, corr, coupling, contrast, bench, fusion, 
     return text
 
 
+# ==============================================================================
+# MODEL 1: DATABASE & GUILT POOL PREDICTOR
+# ==============================================================================
+
+class DatabaseGuiltPoolModel:
+    """
+    Predicts whether a trial produces guilt using database & guilt-pool variables:
+      - Stimulus variables: `video`, `video_theme`
+      - Participant/session variables: `gender`, `age`, `day`, `cohort`
+      - Optional subjective appraisal: `rating_valence`, `rating_arousal`
+    """
+
+    def __init__(self, include_ratings: bool = True, C: float = 0.5):
+        self.include_ratings = include_ratings
+        self.C = C
+        self.cat_cols = []
+        self.num_cols = []
+        self.pipeline = None
+
+    def _prepare_columns(self, df: pd.DataFrame):
+        self.cat_cols = [c for c in ["video", "video_theme", "gender", "cohort", "day"] if c in df.columns]
+        base_num = ["age", "rating_valence", "rating_arousal"] if self.include_ratings else ["age"]
+        self.num_cols = [c for c in base_num if c in df.columns]
+
+    def _build_pipeline(self):
+        pre = ColumnTransformer(
+            [
+                ("cat", OneHotEncoder(handle_unknown="ignore"), self.cat_cols),
+                (
+                    "num",
+                    Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]),
+                    self.num_cols,
+                ),
+            ]
+        )
+        return Pipeline(
+            [
+                ("pre", pre),
+                ("clf", LogisticRegression(C=self.C, class_weight="balanced", max_iter=2000)),
+            ]
+        )
+
+    def fit(self, df: pd.DataFrame, target_col: str = "guilt_primary"):
+        self._prepare_columns(df)
+        X = df[self.cat_cols + self.num_cols].copy()
+        for c in self.cat_cols:
+            X[c] = X[c].astype(str)
+        y = df[target_col].astype(int).to_numpy()
+        self.pipeline = self._build_pipeline().fit(X, y)
+        return self
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
+        X = df[self.cat_cols + self.num_cols].copy()
+        for c in self.cat_cols:
+            X[c] = X[c].astype(str)
+        return self.pipeline.predict_proba(X)[:, 1]
+
+    def top_database_drivers(self, top_k: int = 12) -> pd.DataFrame:
+        ohe = self.pipeline.named_steps["pre"].named_transformers_["cat"]
+        cat_names = list(ohe.get_feature_names_out(self.cat_cols))
+        feature_names = cat_names + self.num_cols
+        weights = self.pipeline.named_steps["clf"].coef_[0]
+        out = pd.DataFrame(
+            {
+                "database_factor": feature_names,
+                "logreg_weight": weights,
+                "abs_weight": np.abs(weights),
+                "effect": np.where(weights > 0, "Increases Guilt Likelihood", "Decreases Guilt Likelihood"),
+            }
+        )
+        return out.sort_values("abs_weight", ascending=False).head(top_k).reset_index(drop=True)
+
+    @staticmethod
+    def cross_validate(df: pd.DataFrame, target_col: str = "guilt_primary", include_ratings: bool = True, n_repeats: int = 5) -> dict:
+        clean = df.dropna(subset=[target_col, "participant_id"]).reset_index(drop=True)
+        y = clean[target_col].astype(int).to_numpy()
+        g = clean["participant_id"].to_numpy()
+        aucs, bal_accs, f1s = [], [], []
+
+        for r in range(n_repeats):
+            cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42 + r)
+            oof = np.full(len(y), np.nan)
+            for tr, te in cv.split(clean, y, g):
+                m = DatabaseGuiltPoolModel(include_ratings=include_ratings).fit(clean.iloc[tr], target_col)
+                oof[te] = m.predict_proba(clean.iloc[te])
+            pred = (oof >= 0.5).astype(int)
+            aucs.append(roc_auc_score(y, oof))
+            bal_accs.append(balanced_accuracy_score(y, pred))
+            f1s.append(f1_score(y, pred, average="macro"))
+
+        return {
+            "n_trials": len(clean),
+            "n_pos": int(y.sum()),
+            "n_participants": int(clean["participant_id"].nunique()),
+            "roc_auc": float(np.mean(aucs)),
+            "balanced_acc": float(np.mean(bal_accs)),
+            "macro_f1": float(np.mean(f1s)),
+        }
+
+
+# ==============================================================================
+# MODEL 2: PHYSIOLOGICAL GUILT DETECTOR (GSR SWEAT + EEG BRAINWAVES)
+# ==============================================================================
+
+class PhysiologicalGuiltDetector:
+    """
+    Detects whether physiological conditions (GSR + EEG) indicate guilt or not.
+    Uses within-subject z-scored signals and unbiased in-fold feature selection
+    (top k_gsr sweat features + top k_eeg brain features).
+    """
+
+    def __init__(self, modality: str = "EEG+GSR", k_gsr: int = 3, k_eeg: int = 5, classifier: str = "logreg"):
+        self.modality = modality  # "GSR", "EEG", "EEG+GSR", or "LateFusion"
+        self.k_gsr = k_gsr
+        self.k_eeg = k_eeg
+        self.classifier = classifier  # "logreg" or "prototype"
+        self.selected_gsr = []
+        self.selected_eeg = []
+        self.scaler_g = StandardScaler()
+        self.scaler_e = StandardScaler()
+        self.scaler_c = StandardScaler()
+        self.model_g = None
+        self.model_e = None
+        self.model_c = None
+
+    def _make_clf(self):
+        if self.classifier == "prototype":
+            return NearestCentroid()
+        return LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000)
+
+    @staticmethod
+    def _score_clf(clf, X_scaled: np.ndarray) -> np.ndarray:
+        if hasattr(clf, "predict_proba"):
+            return clf.predict_proba(X_scaled)[:, 1]
+        d1 = np.linalg.norm(X_scaled - clf.centroids_[1], axis=1)
+        d0 = np.linalg.norm(X_scaled - clf.centroids_[0], axis=1)
+        return 1.0 / (1.0 + np.exp(-(d0 - d1)))
+
+    def fit(self, df_z: pd.DataFrame, target_col: str = "guilt_primary"):
+        gsr_avail = [c for c in GSR_FEATURES if c in df_z.columns]
+        eeg_avail = [
+            c for c in df_z.columns
+            if c.startswith("eeg_") and not c.startswith("eeg_windows") and c not in ("eeg_valid", "eeg_faa_alpha")
+        ]
+        y = df_z[target_col].astype(int).to_numpy()
+
+        fg, _ = f_classif(np.nan_to_num(df_z[gsr_avail].to_numpy(dtype=float)), y)
+        fe, _ = f_classif(np.nan_to_num(df_z[eeg_avail].to_numpy(dtype=float)), y)
+        self.selected_gsr = [gsr_avail[i] for i in np.argsort(np.nan_to_num(fg))[::-1][: min(self.k_gsr, len(gsr_avail))]]
+        self.selected_eeg = [eeg_avail[i] for i in np.argsort(np.nan_to_num(fe))[::-1][: min(self.k_eeg, len(eeg_avail))]]
+
+        Xg = self.scaler_g.fit_transform(df_z[self.selected_gsr].to_numpy(dtype=float))
+        Xe = self.scaler_e.fit_transform(df_z[self.selected_eeg].to_numpy(dtype=float))
+        Xc = self.scaler_c.fit_transform(df_z[self.selected_gsr + self.selected_eeg].to_numpy(dtype=float))
+
+        self.model_g = self._make_clf().fit(Xg, y)
+        self.model_e = self._make_clf().fit(Xe, y)
+        self.model_c = self._make_clf().fit(Xc, y)
+        return self
+
+    def predict_proba(self, df_z: pd.DataFrame) -> np.ndarray:
+        Xg = self.scaler_g.transform(df_z[self.selected_gsr].to_numpy(dtype=float))
+        Xe = self.scaler_e.transform(df_z[self.selected_eeg].to_numpy(dtype=float))
+        Xc = self.scaler_c.transform(df_z[self.selected_gsr + self.selected_eeg].to_numpy(dtype=float))
+
+        pg = self._score_clf(self.model_g, Xg)
+        pe = self._score_clf(self.model_e, Xe)
+        pc = self._score_clf(self.model_c, Xc)
+
+        if self.modality == "GSR":
+            return pg
+        if self.modality == "EEG":
+            return pe
+        if self.modality == "LateFusion":
+            return 0.5 * (pg + pe)
+        return pc
+
+    def predict(self, df_z: pd.DataFrame, threshold: float = 0.5) -> np.ndarray:
+        return (self.predict_proba(df_z) >= threshold).astype(int)
+
+
+# ==============================================================================
+# 3. FEATURE RELEVANCE RANKER (WHICH GSR & EEG FEATURES PREDICT GUILT?)
+# ==============================================================================
+
+def rank_relevant_gsr_eeg_features(
+    verified_df: pd.DataFrame, target_col: str = "guilt_primary", k_gsr: int = 3, k_eeg: int = 5, n_repeats: int = 5
+) -> tuple:
+    """
+    Evaluates PhysiologicalGuiltDetector via 5x5 participant-grouped cross-validation AND
+    computes the exact relevance of every GSR and EEG feature across the 25 training folds.
+    """
+    gsr_cols = [c for c in GSR_FEATURES if c in verified_df.columns]
+    eeg_cols = [
+        c for c in verified_df.columns
+        if c.startswith("eeg_") and not c.startswith("eeg_windows") and c not in ("eeg_valid", "eeg_faa_alpha")
+    ]
+    all_phys = gsr_cols + eeg_cols
+
+    raw_clean = verified_df.dropna(subset=all_phys + [target_col, "participant_id"]).copy().reset_index(drop=True)
+    z_df = raw_clean.copy()
+    z_df[all_phys] = zscore_within_participant(raw_clean, all_phys)
+    z_df = z_df.dropna(subset=all_phys).reset_index(drop=True)
+
+    y = z_df[target_col].astype(int).to_numpy()
+    g = z_df["participant_id"].to_numpy()
+    Xg = z_df[gsr_cols].to_numpy(dtype=float)
+    Xe = z_df[eeg_cols].to_numpy(dtype=float)
+
+    gsr_sel_counts = np.zeros(len(gsr_cols))
+    eeg_sel_counts = np.zeros(len(eeg_cols))
+    gsr_weights, eeg_weights = [], []
+    total_folds = 0
+
+    oof = {m: np.full((n_repeats, len(y)), np.nan) for m in ("GSR", "EEG", "EEG+GSR", "LateFusion", "Prototype_LateFusion")}
+
+    for r in range(n_repeats):
+        cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42 + r)
+        for tr, te in cv.split(z_df, y, g):
+            total_folds += 1
+            fg, _ = f_classif(Xg[tr], y[tr])
+            fe, _ = f_classif(Xe[tr], y[tr])
+            top_g = np.argsort(np.nan_to_num(fg))[::-1][:k_gsr]
+            top_e = np.argsort(np.nan_to_num(fe))[::-1][:k_eeg]
+            gsr_sel_counts[top_g] += 1
+            eeg_sel_counts[top_e] += 1
+
+            # Fit full modality models on training fold to record standardized weights
+            mg_full = Pipeline([("s", StandardScaler()), ("c", LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000))]).fit(Xg[tr], y[tr])
+            me_full = Pipeline([("s", StandardScaler()), ("c", LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000))]).fit(Xe[tr], y[tr])
+            gsr_weights.append(mg_full.named_steps["c"].coef_[0])
+            eeg_weights.append(me_full.named_steps["c"].coef_[0])
+
+            # Evaluate unbiased in-fold selected detectors on unseen participants te
+            for mod in ("GSR", "EEG", "EEG+GSR", "LateFusion"):
+                det = PhysiologicalGuiltDetector(modality=mod, k_gsr=k_gsr, k_eeg=k_eeg, classifier="logreg").fit(z_df.iloc[tr], target_col)
+                oof[mod][r, te] = det.predict_proba(z_df.iloc[te])
+
+            det_proto = PhysiologicalGuiltDetector(modality="LateFusion", k_gsr=k_gsr, k_eeg=k_eeg, classifier="prototype").fit(z_df.iloc[tr], target_col)
+            oof["Prototype_LateFusion"][r, te] = det_proto.predict_proba(z_df.iloc[te])
+
+    # Within-subject Spearman correlation with target_col
+    R = rankdata(z_df[all_phys].to_numpy(), axis=0)
+    t_rank = rankdata(y)
+    Rc = R - R.mean(0)
+    tc = t_rank - t_rank.mean()
+    rhos = (Rc * tc[:, None]).sum(0) / (np.sqrt((Rc ** 2).sum(0)) * np.sqrt((tc ** 2).sum()) + 1e-12)
+
+    gw = np.vstack(gsr_weights)
+    ew = np.vstack(eeg_weights)
+    sel_pcts = np.concatenate([100.0 * gsr_sel_counts / total_folds, 100.0 * eeg_sel_counts / total_folds])
+    mean_w = np.concatenate([gw.mean(axis=0), ew.mean(axis=0)])
+    std_w = np.concatenate([gw.std(axis=0), ew.std(axis=0)])
+
+    desc = raw_clean[all_phys].agg(["count", "mean", "median", "std", "min", "max"]).T.reset_index()
+    desc.rename(columns={"index": "feature"}, inplace=True)
+
+    ranking_df = pd.DataFrame(
+        {
+            "target": target_col,
+            "feature": all_phys,
+            "modality": ["GSR" if c.startswith("gsr_") else "EEG" for c in all_phys],
+            "unbiased_fold_selection_pct": np.round(sel_pcts, 1),
+            "spearman_rho_within_subj": np.round(rhos, 4),
+            "logreg_weight_mean": np.round(mean_w, 4),
+            "logreg_weight_std": np.round(std_w, 4),
+            "direction_in_guilt": np.where(rhos > 0, "Higher in Guilt", "Lower in Guilt"),
+        }
+    ).merge(desc, on="feature", how="left")
+
+    ranking_df = ranking_df.sort_values(
+        ["modality", "unbiased_fold_selection_pct", "logreg_weight_mean"], ascending=[False, False, True]
+    ).reset_index(drop=True)
+
+    perf_summary = {
+        mod: float(np.mean([roc_auc_score(y, oof[mod][r]) for r in range(n_repeats)]))
+        for mod in oof
+    }
+    perf_summary["n_trials"] = len(z_df)
+    perf_summary["n_pos"] = int(y.sum())
+    perf_summary["n_participants"] = int(z_df["participant_id"].nunique())
+    return ranking_df, perf_summary
+
+
+
+
+def run_two_phase_and_fused_exports(trials: pd.DataFrame, features: pd.DataFrame, out_dir: Path) -> None:
+    """
+    Runs Phase 1 (Database & Guilt Pool Model), Phase 2 (Physiological Guilt Detector & Feature Ranker),
+    and exports `fused_guilt_master_table.csv`, `relevant_gsr_eeg_features_ranked.csv`,
+    `physiological_guilt_detector_benchmark.csv`, and `database_guilt_pool_top_predictors.csv`.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if features is None or features.empty:
+        return
+
+    base_trials = trials if (trials is not None and not trials.empty) else features
+    gb_pool = base_trials[base_trials["part_of_guilt_block"].astype(bool)].copy()
+    if not gb_pool.empty and gb_pool["guilt_primary"].nunique() >= 2:
+        db_model = DatabaseGuiltPoolModel(include_ratings=True).fit(gb_pool, "guilt_primary")
+        db_model.top_database_drivers(top_k=12).to_csv(out_dir / "database_guilt_pool_top_predictors.csv", index=False)
+
+    ver_df = features[features["has_gsr"].astype(bool) & features["has_eeg"].astype(bool)].copy()
+    if ver_df.empty:
+        return
+
+    ver_df["fear_primary"] = _clean_str_col(ver_df["final_emotion_label"]) == "fear"
+    felt_clean = _clean_str_col(ver_df["final_emotion_label"])
+
+    phys_tasks = [
+        ("A. All Verified Trials: Primary Guilt vs Not", ver_df, "guilt_primary"),
+        ("B. Guilt Pool Only: Felt Guilt vs Resistant", ver_df[ver_df["part_of_guilt_block"].astype(bool)], "guilt_primary"),
+        ("C. All Verified Trials: Guilt Block vs Other Blocks", ver_df, "part_of_guilt_block"),
+        ("D. All Verified Trials: Any Guilt (Q1/Q2) vs None", ver_df, "guilt_any"),
+        ("E. Guilt Pool Only: Guilt vs Sadness", ver_df[ver_df["part_of_guilt_block"].astype(bool) & felt_clean.isin(["guilt", "sadness"])], "guilt_primary"),
+        ("F. Direct Contrast: Guilt vs Fear", ver_df[felt_clean.isin(["guilt", "fear"])], "guilt_primary"),
+    ]
+
+    all_rankings, phys_bench_rows = [], []
+    for task_label, sub_df, tgt_col in phys_tasks:
+        if len(sub_df) < 15 or sub_df[tgt_col].nunique() < 2:
+            continue
+        try:
+            rk_df, perf = rank_relevant_gsr_eeg_features(sub_df, target_col=tgt_col)
+            rk_df["task_name"] = task_label
+            all_rankings.append(rk_df)
+            phys_bench_rows.append({"Task": task_label, **perf})
+        except Exception as exc:
+            print(f"Skipping {task_label}: {exc}")
+
+    if phys_bench_rows:
+        pd.DataFrame(phys_bench_rows).to_csv(out_dir / "physiological_guilt_detector_benchmark.csv", index=False)
+    if all_rankings:
+        pd.concat(all_rankings, ignore_index=True).to_csv(out_dir / "relevant_gsr_eeg_features_ranked.csv", index=False)
+
+    # Build fused_guilt_master_table.csv combining exact 5 tags + metadata + Phase 1/2/Fused probabilities + 15 FOI columns
+    gsr_cols = [c for c in GSR_FEATURES if c in ver_df.columns]
+    eeg_cols = [c for c in ver_df.columns if c.startswith("eeg_") and not c.startswith("eeg_windows") and c not in ("eeg_valid", "eeg_faa_alpha")]
+    phys_all = gsr_cols + eeg_cols
+
+    ver_clean = ver_df.dropna(subset=phys_all).copy().reset_index(drop=True)
+    ver_z = ver_clean.copy()
+    ver_z[phys_all] = zscore_within_participant(ver_clean, phys_all)
+    ver_z = ver_z.dropna(subset=phys_all).reset_index(drop=True)
+
+    if len(ver_z) >= 20 and ver_z["guilt_primary"].nunique() == 2:
+        y = ver_z["guilt_primary"].astype(int).to_numpy()
+        g = ver_z["participant_id"].to_numpy()
+        n_splits = min(5, ver_z.loc[y == 1, "participant_id"].nunique(), ver_z.loc[y == 0, "participant_id"].nunique())
+        if n_splits >= 2:
+            oof_p1 = np.full(len(y), np.nan)
+            oof_p2_g = np.full(len(y), np.nan)
+            oof_p2_e = np.full(len(y), np.nan)
+            oof_p2_f = np.full(len(y), np.nan)
+            cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
+            for tr, te in cv.split(ver_z, y, g):
+                m1 = DatabaseGuiltPoolModel(include_ratings=True).fit(ver_z.iloc[tr], "guilt_primary")
+                oof_p1[te] = m1.predict_proba(ver_z.iloc[te])
+                det_g = PhysiologicalGuiltDetector(modality="GSR", k_gsr=TOP_K_GSR, k_eeg=TOP_K_EEG).fit(ver_z.iloc[tr], "guilt_primary")
+                det_e = PhysiologicalGuiltDetector(modality="EEG", k_gsr=TOP_K_GSR, k_eeg=TOP_K_EEG).fit(ver_z.iloc[tr], "guilt_primary")
+                pg = det_g.predict_proba(ver_z.iloc[te])
+                pe = det_e.predict_proba(ver_z.iloc[te])
+                oof_p2_g[te] = pg
+                oof_p2_e[te] = pe
+                oof_p2_f[te] = 0.5 * (pg + pe)
+
+            oof_fused = 0.75 * oof_p1 + 0.25 * oof_p2_g
+            pred_df = pd.DataFrame({
+                "participant_id": ver_z["participant_id"],
+                "day": ver_z["day"].astype(int),
+                "start_marker": pd.to_numeric(ver_z["start_marker"]),
+                "phase1_db_guilt_prob": np.round(oof_p1, 4),
+                "phase2_gsr_guilt_prob": np.round(oof_p2_g, 4),
+                "phase2_eeg_guilt_prob": np.round(oof_p2_e, 4),
+                "phase2_phys_fused_prob": np.round(oof_p2_f, 4),
+                "fused_db_plus_phys_prob": np.round(oof_fused, 4),
+                "phys_indicates_guilt": oof_p2_g >= 0.5,
+                "fused_indicates_guilt": oof_fused >= 0.5,
+            })
+
+            master_df = ver_df.copy()
+            master_df["day"] = master_df["day"].astype(int)
+            master_df["start_marker"] = pd.to_numeric(master_df["start_marker"])
+            master_df["eeg_valid"] = True
+            master_df["gsr"] = pd.to_numeric(master_df["gsr_tonic_mean_uS"], errors="coerce").round(6)
+            master_df = master_df.merge(pred_df, on=KEYS, how="left")
+
+            foi_cols = [c for c in FOI_ORDERED_COLS if c in master_df.columns]
+            master_cols = [
+                "participant_id", "day", "start_marker", "eeg_valid", "gsr",
+                "video", "video_theme", "video_duration_s", "cohort", "gender", "age",
+                "default_emotion_label", "final_emotion_label", "secondary_emotions",
+                "part_of_guilt_block", "guilt_primary", "guilt_secondary", "guilt_first_in_secondary", "guilt_any",
+                "rating_valence", "rating_arousal",
+                "phase1_db_guilt_prob", "phase2_gsr_guilt_prob", "phase2_eeg_guilt_prob", "phase2_phys_fused_prob", "fused_db_plus_phys_prob",
+                "phys_indicates_guilt", "fused_indicates_guilt",
+            ] + foi_cols
+            master_cols = [c for c in master_cols if c in master_df.columns]
+            master_df[master_cols].sort_values(KEYS).reset_index(drop=True).to_csv(out_dir / "fused_guilt_master_table.csv", index=False)
+
+
 def process(data_dir: Path, out_dir: Path) -> None:
     data_dir = Path(data_dir)
     out_dir = Path(out_dir)
@@ -1575,6 +1979,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     # Export the 4 core CSV tables + full validity & feature summary tables
     sel_sub = imp_df[(imp_df["norm"] == "within-subject z") & (imp_df["model"] == "LogReg")] if not imp_df.empty else pd.DataFrame()
     export_validity_and_feature_tables(trials, features, sel_sub, out_dir)
+    run_two_phase_and_fused_exports(trials, features, out_dir)
 
     save_benchmark_plot(bench, out_dir / "benchmark_within_subject_z.png", norm="within-subject z")
     save_benchmark_plot(bench, out_dir / "benchmark_none.png", norm="none")
