@@ -33,8 +33,6 @@ import numpy as np
 import pandas as pd
 from scipy.signal import butter, find_peaks, sosfiltfilt, welch
 
-from bdf_loader import load_bdf
-
 HERE = Path(__file__).resolve().parent
 
 # =====================================================================================================================
@@ -120,6 +118,8 @@ def read_session(bdf_path):
     converted from µV to µS. Channels are identified from the record map (`mne_type` / `modality`), with their usual
     names as a fallback.
     """
+    from bdf_loader import load_bdf   # imported here: only notebook 01 reads BDF files (needs pyedflib)
+
     raw, data_df, channels = load_bdf(bdf_path)
     sfreq = float(raw.info["sfreq"])
 
