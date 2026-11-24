@@ -321,10 +321,7 @@ def process_session(bdf_path, metadata_path, labels, participant, day, task="emo
     Returns the trial table (one row per trial: annotations, EEG quality and features)
     and the EEG spectra used for plotting (see `eeg_features`).
     """
-    try:
-        from starting_notebooks.bdf_loader import load_bdf
-    except ImportError:
-        from bdf_loader import load_bdf
+    from bdf_loader import load_bdf
 
     raw, data_df, channels = load_bdf(bdf_path)
     sfreq = float(raw.info["sfreq"])

@@ -4,7 +4,6 @@ from pathlib import Path
 import mne
 import numpy as np
 import pandas as pd
-import pyedflib
 
 
 def uV_to_uS(voltage, calibration_table=None):
@@ -62,6 +61,8 @@ def load_bdf(bdf_path: str | Path, fallback_eeg: list[str] | None = None):
     # MNE provides the annotations; pyEDFlib reads the stored physical units
     # and each channel at its native sampling rate.
     raw = mne.io.read_raw_bdf(bdf_path, preload=False, verbose="ERROR")
+    import pyedflib   # imported here: only reading BDF files needs it
+
     with pyedflib.EdfReader(str(bdf_path)) as reader:
         labels = reader.getSignalLabels()
         units = [reader.getPhysicalDimension(i) for i in range(reader.signals_in_file)]
