@@ -1,8 +1,15 @@
+# Python 3.12
+# Pipeline (pipeline/, notebooks 00 to 08)
 mne==1.13.2
 pyedflib==0.1.42
 numpy==2.4.6
 pandas==3.0.1
 scipy==1.17.1
-scikit-learn
-matplotlib
-seaborn
+scikit-learn==1.9.1
+statsmodels==0.15.0
+matplotlib==3.11.2
+huggingface_hub==2.4.0
+ipykernel==7.4.0        # runs the notebooks in VS Code; for Jupyter in a browser, also: pip install jupyterlab
+
+# Not used by the pipeline
+seaborn                 # process.py (hackathon template)
