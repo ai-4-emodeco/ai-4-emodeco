@@ -1,40 +1,60 @@
 """
-HABS / Azure-Ready Context-Guided, Physiology-Only Emotion & Guilt Pipeline (`process.py`)
+All-vs-All Physiological Emotion Detector (`all_vs_all_phys_detector.py`)
 
-Exposes `process(data_dir, out_dir)` for HABS cloud execution (`from process import process`)
-and also runs standalone from the command line (`python process.py --data ./data --out ./out`).
+Exposes `process(data_dir, out_dir)` for HABS / Azure (`from process import process`)
+and supports CLI runs (`python all_vs_all_phys_detector.py --data ./data --out ./out`).
+
+Designed around the guilt-vs-rest notebook methodology (`6. The guilt detector`):
+  1. Uses ONLY physiological signal features (`eeg_*`, `ecg_*`, `gsr_*`, `resp_*` plus
+     equivalents if present) — zero context or self-report rating tags at prediction time.
+  2. Standardizes each feature within each session (`[participant_id, day]`, falling back
+     to `participant_id` when `day` is absent) using mean and std without labels, setting
+     invalid/missing features to `0.0` (the session mean), and filtering out non-emotion
+     markers such as `testsubject`.
+  3. Evaluates **all-vs-all** multiclass emotion classification across all emotions present:
+       - `RandomForestClassifier` (300 trees, `min_samples_leaf=5`, `class_weight="balanced"`)
+       - `LogisticRegression` (`C=0.1`, `class_weight="balanced"`)
+       - `HistGradientBoostingClassifier` (GBDT)
+       - `PhysAllVsAllNet` (PyTorch neural network)
+       - `AllVsAllEnsemble` (blended probabilities across models)
+  4. Computes full all-vs-all metrics on held-out unseen participants:
+       - Multiclass Macro ROC-AUC (OvR), Weighted ROC-AUC, Balanced Accuracy, Macro F1, Top-3 Accuracy
+       - Per-emotion One-vs-Rest AUC, predicted vs. actual emotion shares, a full
+         **Pairwise All-vs-All AUC Matrix** (`all_vs_all_pairwise_auc.csv`), and a full
+         **All-vs-All Confusion Matrix** (`all_vs_all_confusion_matrix.csv`).
+       - Signal-group permutation importance (EEG, ECG, GSR, Resp) measured by Macro AUC lost.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import pickle
 import sys
 import traceback
 import warnings
+from itertools import combinations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
-from sklearn.feature_selection import f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score, roc_auc_score
 from sklearn.model_selection import GroupShuffleSplit
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 warnings.filterwarnings("ignore")
 
+SIGNALS = ("eeg", "ecg", "gsr", "resp")
 NON_EMOTION_LABELS = {"", "nan", "none", "unknown", "testsubject", "test_subject", "test"}
 
 
+def as_bool(s: pd.Series) -> pd.Series:
+    return s.astype(str).str.strip().str.lower().isin({"true", "1", "1.0"})
+
+
 def format_markdown_table(df: pd.DataFrame) -> str:
-    """Formats a DataFrame as a Markdown table without requiring `tabulate`."""
     if df.empty:
         return "_No rows available._"
     cols = [str(c) for c in df.columns]
@@ -58,123 +78,110 @@ def format_markdown_table(df: pd.DataFrame) -> str:
     return "\n".join([header, divider] + rows)
 
 
-def detect_physiology_columns(df: pd.DataFrame) -> Dict[str, List[str]]:
+def detect_signal_features(df: pd.DataFrame) -> Tuple[Dict[str, List[str]], List[str]]:
     """
-    Captures all team-prefixed physiological sensor columns:
-      - EEG: `gift.eeg_`, `camille.eeg_`, `alina.eeg_`, `xm.eeg_`, `eeg_`
-      - GSR: `gift.gsr_`, `alina.gsr_`, `alina.scr_`, `xm.gsr_`, `gsr_`, `gsr`
-      - ECG/HR: `alina.ecg_`, `alina.hr_`, `alina.rmssd_ms`, `xm.ecg_`, `gift.ecg_`, `ecg_`, `hr_`
-      - Respiration: `xm.resp_`, `alina.resp_`, `gift.resp_`, `resp_`
+    Maps physiological columns to `eeg`, `ecg`, `gsr`, and `resp`.
+    Supports standard `eeg_*` / `ecg_*` / `gsr_*` / `resp_*` (excluding `*_valid`)
+    as well as team-prefixed columns (`gift.*`, `camille.*`, `alina.*`, `xm.*`).
     """
     excluded = {
         "participant_id", "day", "start_marker", "split", "video", "video_theme",
-        "default_emotion_label", "final_emotion_label", "guilt_video", "guilt_reported",
-        "guilt_rank", "rating_valence", "rating_arousal", "rating_dominance",
+        "default_emotion", "default_emotion_label", "final_emotion_label",
+        "guilt_video", "guilt_reported", "guilt_rank", "design",
+        "rating_valence", "rating_arousal", "rating_dominance",
         "eeg_valid", "gsr_valid", "ecg_valid", "resp_valid",
     }
-    eeg_cols, gsr_cols, ecg_cols, resp_cols = [], [], [], []
+    groups: Dict[str, List[str]] = {s: [] for s in SIGNALS}
     for c in df.columns:
-        if c in excluded:
+        if c in excluded or c.endswith("_valid"):
             continue
         cl = c.lower()
-        if cl.startswith(("gift.eeg_", "camille.eeg_", "alina.eeg_", "xm.eeg_", "eeg_")):
-            eeg_cols.append(c)
-        elif cl.startswith(("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_", "gsr_")) or cl == "gsr":
-            gsr_cols.append(c)
-        elif cl.startswith(("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_", "ecg_", "hr_")) or cl == "alina.rmssd_ms":
-            ecg_cols.append(c)
-        elif cl.startswith(("xm.resp_", "alina.resp_", "gift.resp_", "resp_")):
-            resp_cols.append(c)
-    return {"eeg": eeg_cols, "gsr": gsr_cols, "ecg": ecg_cols, "resp": resp_cols}
+        if cl.startswith("eeg_") or any(cl.startswith(p) for p in ("gift.eeg_", "camille.eeg_", "alina.eeg_", "xm.eeg_")):
+            groups["eeg"].append(c)
+        elif cl.startswith(("ecg_", "hr_")) or any(cl.startswith(p) for p in ("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_")) or cl == "alina.rmssd_ms":
+            groups["ecg"].append(c)
+        elif cl.startswith("gsr_") or cl == "gsr" or any(cl.startswith(p) for p in ("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_")):
+            groups["gsr"].append(c)
+        elif cl.startswith("resp_") or any(cl.startswith(p) for p in ("xm.resp_", "alina.resp_", "gift.resp_")):
+            groups["resp"].append(c)
+
+    ordered = [c for s in SIGNALS for c in groups[s]]
+    return groups, ordered
 
 
-def discover_physiology_csv(data_dir: Path, out_dir: Path, explicit_csv: Optional[Path] = None) -> Optional[Path]:
-    """Finds the best CSV containing actual physiological sensor columns."""
-    preferred_names = [
+def discover_input_csv(data_dir: Path, out_dir: Path, explicit_csv: Optional[Path] = None) -> Optional[Path]:
+    preferred = [
+        "features.csv",
         "all_features_with_relevant_tags.csv",
         "all_features.csv",
         "all_features_full_tagged.csv",
         "features_of_interest_trials_final.csv",
-        "participant_trials_verified_table.csv",
     ]
     script_dir = Path(__file__).resolve().parent
-    roots = [data_dir, script_dir, Path("."), out_dir, Path("./data"), Path("./out"), Path("./outputs")]
-
+    roots = [
+        data_dir,
+        data_dir / "outputs",
+        script_dir,
+        script_dir.parent / "outputs",
+        Path("."),
+        Path("./outputs"),
+        out_dir,
+    ]
     candidates: List[Path] = []
     if explicit_csv is not None and Path(explicit_csv).exists():
         candidates.append(Path(explicit_csv))
-
     for r in roots:
         if not r.exists():
             continue
-        for nm in preferred_names:
+        for nm in preferred:
             p = r / nm
             if p.exists() and p.is_file() and p not in candidates:
                 candidates.append(p)
-
-    for r in (data_dir, script_dir):
-        if not r.exists():
-            continue
-        for pattern in ("*.csv", "*/*.csv"):
-            for p in sorted(r.glob(pattern)):
-                if p.is_file() and p not in candidates:
-                    if any(k in p.name.lower() for k in ("feature", "phys", "trial")):
-                        candidates.append(p)
+        for p in sorted(r.glob("*.csv")):
+            if p.is_file() and p not in candidates and any(k in p.name.lower() for k in ("feature", "phys", "trial")):
+                candidates.append(p)
 
     for cand in candidates:
         try:
             hdr = pd.read_csv(cand, nrows=2)
-            mods = detect_physiology_columns(hdr)
-            if sum(len(v) for v in mods.values()) > 0:
+            groups, cols = detect_signal_features(hdr)
+            if len(cols) > 0:
                 return cand
         except Exception:
             continue
     return None
 
 
-def zscore_within_participant(
-    df: pd.DataFrame,
-    cols: List[str],
-    group_col: str = "participant_id",
-    min_trials: int = 2,
-) -> pd.DataFrame:
-    """Calibrates each feature relative to each participant's own mean and std."""
-    valid_cols = [c for c in cols if c in df.columns]
-    if not valid_cols:
-        return pd.DataFrame(index=df.index)
-    num = df[valid_cols].apply(pd.to_numeric, errors="coerce")
-    if group_col not in df.columns:
-        return num
-    g = num.groupby(df[group_col])
-    means = g.transform("mean")
-    stds = g.transform("std")
-    z_arr = np.where(
-        stds.to_numpy() > 0.0,
-        (num.to_numpy() - means.to_numpy()) / np.where(stds.to_numpy() > 0.0, stds.to_numpy(), np.nan),
-        0.0,
-    )
-    z_df = pd.DataFrame(z_arr, index=df.index, columns=valid_cols)
-    counts = num[valid_cols[0]].groupby(df[group_col]).transform("count")
-    z_df.loc[counts < min_trials, :] = np.nan
-    return z_df
+def standardize_within_session(df: pd.DataFrame, feature_cols: List[str]) -> pd.DataFrame:
+    """Standardizes each feature within session (`[participant_id, day]`), setting invalid/NaN to 0."""
+    num = df[feature_cols].apply(pd.to_numeric, errors="coerce")
+    if "participant_id" in df.columns and "day" in df.columns:
+        session_keys = [df["participant_id"], df["day"]]
+    elif "participant_id" in df.columns:
+        session_keys = [df["participant_id"]]
+    else:
+        return num.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    by_session = num.groupby(session_keys)
+    z = (num - by_session.transform("mean")) / by_session.transform("std")
+    return z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
 
-def select_top_k_features(train_df: pd.DataFrame, y_train: np.ndarray, cols: List[str], k: int) -> List[str]:
-    """Selects top-k physiological features strictly on the training split via ANOVA F-test."""
-    if not cols or k <= 0:
-        return []
-    X_imp = SimpleImputer(strategy="constant", fill_value=0.0).fit_transform(train_df[cols])
-    if len(np.unique(y_train)) < 2:
-        return cols[: min(k, len(cols))]
-    f_vals, _ = f_classif(X_imp, y_train)
-    idx = np.argsort(np.nan_to_num(f_vals, nan=0.0))[::-1][: min(k, len(cols))]
-    return [cols[int(i)] for i in idx]
+def extract_emotion_column(df: pd.DataFrame) -> pd.Series:
+    """Extracts primary emotion label from `final_emotion_label`, `reported_emotion_1`, or `default_emotion`."""
+    if "final_emotion_label" in df.columns:
+        s = df["final_emotion_label"].fillna("").astype(str).str.strip().str.lower()
+        if (s != "").any():
+            return s
+    for cand in ("reported_emotion_1", "reported_emotion", "default_emotion", "default_emotion_label"):
+        if cand in df.columns:
+            return df[cand].fillna("").astype(str).str.strip().str.lower()
+    raise ValueError("No emotion label column found (`final_emotion_label`, `reported_emotion_1`, or `default_emotion`).")
 
 
-def align_probabilities(probs: np.ndarray, classes: np.ndarray, n_classes: int) -> np.ndarray:
-    """Ensures probability matrices have exact shape (n_samples, n_classes)."""
+def align_proba(probs: np.ndarray, classes: np.ndarray, n_classes: int) -> np.ndarray:
     if probs.ndim == 1:
-        probs = probs[:, None]
+        probs = np.column_stack([1.0 - probs, probs])
     if probs.shape[1] == n_classes:
         return probs
     out = np.zeros((probs.shape[0], n_classes), dtype=float)
@@ -186,214 +193,159 @@ def align_probabilities(probs: np.ndarray, classes: np.ndarray, n_classes: int) 
     return np.where(rs > 0, out / np.where(rs > 0, rs, 1.0), 1.0 / max(1, n_classes))
 
 
-def fit_distilled_student_net(
-    Xp_tr: np.ndarray,
-    y_emo_tr: np.ndarray,
-    y_g_tr: np.ndarray,
-    teacher_emo_probs_tr: np.ndarray,
-    teacher_g_probs_tr: np.ndarray,
-    Xp_va: np.ndarray,
-    y_emo_va: np.ndarray,
-    y_g_va: np.ndarray,
-    Xp_te: np.ndarray,
-    Xp_all: np.ndarray,
-    mod_dims: Tuple[int, int, int, int],
-    n_emotions: int,
-    distill_alpha: float = 0.45,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Trains `DistilledPhysNet` (PyTorch Student):
-      - Input: ONLY physiological features + 4 sensor-missingness masks.
-      - Training Loss: Hard ground-truth labels + soft probability targets from the
-        context-aware Teacher (Knowledge Distillation).
-      - Inference: 100% Physiology-Only.
-    """
-    d_eeg, d_gsr, d_ecg, d_resp = mod_dims
+def fit_neural_all_vs_all(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_va: np.ndarray,
+    y_va: np.ndarray,
+    X_te: np.ndarray,
+    n_classes: int,
+    seed: int = 0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Trains a PyTorch all-vs-all multiclass network on session-standardized physiology."""
     try:
         import torch
         import torch.nn as nn
-        import torch.nn.functional as F
         from torch.utils.data import DataLoader, TensorDataset
 
-        class DistilledPhysNet(nn.Module):
-            def __init__(self, de: int, dg: int, dc: int, dr: int, n_cls: int, dropout: float = 0.35):
-                super().__init__()
-                self.de, self.dg, self.dc, self.dr = de, dg, dc, dr
-                self.eeg_enc = nn.Sequential(nn.Linear(max(1, de), 32), nn.LayerNorm(32), nn.SiLU(), nn.Dropout(dropout))
-                self.gsr_enc = nn.Sequential(nn.Linear(max(1, dg), 16), nn.LayerNorm(16), nn.SiLU(), nn.Dropout(dropout))
-                self.ecg_enc = nn.Sequential(nn.Linear(max(1, dc), 16), nn.LayerNorm(16), nn.SiLU(), nn.Dropout(dropout))
-                self.resp_enc = nn.Sequential(nn.Linear(max(1, dr), 8), nn.LayerNorm(8), nn.SiLU(), nn.Dropout(dropout))
-                self.mask_enc = nn.Sequential(nn.Linear(4, 8), nn.SiLU())
-                hid = 32 + 16 + 16 + 8 + 8
-                self.trunk = nn.Sequential(
-                    nn.Linear(hid, 48), nn.LayerNorm(48), nn.SiLU(), nn.Dropout(dropout),
-                    nn.Linear(48, 32), nn.LayerNorm(32), nn.SiLU(), nn.Dropout(dropout),
-                )
-                self.emotion_head = nn.Linear(32, n_cls)
-                self.guilt_head = nn.Linear(32, 1)
-
-            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-                i1 = self.de
-                i2 = i1 + self.dg
-                i3 = i2 + self.dc
-                i4 = i3 + self.dr
-                xe = x[:, :i1] if self.de > 0 else torch.zeros((x.shape[0], 1), device=x.device)
-                xg = x[:, i1:i2] if self.dg > 0 else torch.zeros((x.shape[0], 1), device=x.device)
-                xc = x[:, i2:i3] if self.dc > 0 else torch.zeros((x.shape[0], 1), device=x.device)
-                xr = x[:, i3:i4] if self.dr > 0 else torch.zeros((x.shape[0], 1), device=x.device)
-                xm = x[:, i4 : i4 + 4]
-                h = torch.cat(
-                    [self.eeg_enc(xe), self.gsr_enc(xg), self.ecg_enc(xc), self.resp_enc(xr), self.mask_enc(xm)],
-                    dim=-1,
-                )
-                z = self.trunk(h)
-                return self.emotion_head(z), self.guilt_head(z).squeeze(-1)
-
-        torch.manual_seed(42)
+        torch.manual_seed(seed)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        net = DistilledPhysNet(d_eeg, d_gsr, d_ecg, d_resp, n_emotions).to(device)
-        opt = torch.optim.AdamW(net.parameters(), lr=1.5e-3, weight_decay=1e-2)
+        in_dim = X_tr.shape[1]
 
-        counts = np.bincount(y_emo_tr, minlength=n_emotions).clip(min=1)
-        cls_w = torch.tensor((len(y_emo_tr) / (n_emotions * counts)) ** 0.35, dtype=torch.float32, device=device)
-        ce_hard = nn.CrossEntropyLoss(weight=cls_w)
-        bce_hard = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([6.0], dtype=torch.float32, device=device))
+        class PhysAllVsAllNet(nn.Module):
+            def __init__(self, d_in: int, n_cls: int):
+                super().__init__()
+                self.net = nn.Sequential(
+                    nn.Linear(d_in, 64),
+                    nn.LayerNorm(64),
+                    nn.SiLU(),
+                    nn.Dropout(0.35),
+                    nn.Linear(64, 32),
+                    nn.LayerNorm(32),
+                    nn.SiLU(),
+                    nn.Dropout(0.25),
+                    nn.Linear(32, n_cls),
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.net(x)
+
+        model = PhysAllVsAllNet(in_dim, n_classes).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+        counts = np.bincount(y_tr, minlength=n_classes).clip(min=1)
+        weights = torch.tensor((len(y_tr) / (n_classes * counts)) ** 0.35, dtype=torch.float32, device=device)
+        criterion = nn.CrossEntropyLoss(weight=weights)
 
         loader = DataLoader(
-            TensorDataset(
-                torch.tensor(Xp_tr, dtype=torch.float32),
-                torch.tensor(y_emo_tr, dtype=torch.long),
-                torch.tensor(y_g_tr, dtype=torch.float32),
-                torch.tensor(np.clip(teacher_emo_probs_tr, 1e-6, 1.0), dtype=torch.float32),
-                torch.tensor(np.clip(teacher_g_probs_tr, 1e-6, 1.0 - 1e-6), dtype=torch.float32),
-            ),
+            TensorDataset(torch.tensor(X_tr, dtype=torch.float32), torch.tensor(y_tr, dtype=torch.long)),
             batch_size=64,
             shuffle=True,
         )
 
-        best_sc, best_sd = -1.0, None
-        for _ in range(45):
-            net.train()
-            for bx, bye, byg, bt_emo, bt_g in loader:
-                bx, bye, byg = bx.to(device), bye.to(device), byg.to(device)
-                bt_emo, bt_g = bt_emo.to(device), bt_g.to(device)
+        best_score, best_state = -1.0, None
+        for _ in range(35):
+            model.train()
+            for bx, by in loader:
+                bx, by = bx.to(device), by.to(device)
                 opt.zero_grad()
-                el, gl = net(bx)
-
-                loss_hard = ce_hard(el, bye) + 0.5 * bce_hard(gl, byg)
-                log_p = F.log_softmax(el, dim=-1)
-                loss_kl = F.kl_div(log_p, bt_emo, reduction="batchmean")
-                loss_g_soft = F.binary_cross_entropy_with_logits(gl, bt_g)
-                loss = (1.0 - distill_alpha) * loss_hard + distill_alpha * (loss_kl + 0.5 * loss_g_soft)
+                loss = criterion(model(bx), by)
                 loss.backward()
                 opt.step()
 
-            net.eval()
+            model.eval()
             with torch.no_grad():
-                vel, vgl = net(torch.tensor(Xp_va, dtype=torch.float32, device=device))
-                vp = torch.softmax(vel, dim=-1).cpu().numpy()
-                vgp = torch.sigmoid(vgl).cpu().numpy()
+                vp = torch.softmax(model(torch.tensor(X_va, dtype=torch.float32, device=device)), dim=-1).cpu().numpy()
                 try:
-                    sc = 0.5 * (
-                        float(roc_auc_score(y_emo_va, vp, multi_class="ovr", average="macro"))
-                        + float(roc_auc_score(y_g_va, vgp))
-                    )
+                    sc = float(roc_auc_score(y_va, vp, multi_class="ovr", average="macro"))
                 except Exception:
-                    sc = float((vp.argmax(axis=1) == y_emo_va).mean())
-                if sc > best_sc:
-                    best_sc = sc
-                    best_sd = {k: v.cpu().clone() for k, v in net.state_dict().items()}
+                    sc = float(balanced_accuracy_score(y_va, vp.argmax(axis=1)))
+                if sc > best_score:
+                    best_score = sc
+                    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
-        if best_sd is not None:
-            net.load_state_dict(best_sd)
-        net.eval()
+        if best_state is not None:
+            model.load_state_dict(best_state)
+        model.eval()
         with torch.no_grad():
-            vel, vgl = net(torch.tensor(Xp_va, dtype=torch.float32, device=device))
-            tel, tgl = net(torch.tensor(Xp_te, dtype=torch.float32, device=device))
-            ael, agl = net(torch.tensor(Xp_all, dtype=torch.float32, device=device))
-            return (
-                torch.softmax(vel, dim=-1).cpu().numpy(),
-                torch.sigmoid(vgl).cpu().numpy(),
-                torch.softmax(tel, dim=-1).cpu().numpy(),
-                torch.sigmoid(tgl).cpu().numpy(),
-                torch.softmax(ael, dim=-1).cpu().numpy(),
-                torch.sigmoid(agl).cpu().numpy(),
-            )
+            p_va = torch.softmax(model(torch.tensor(X_va, dtype=torch.float32, device=device)), dim=-1).cpu().numpy()
+            p_te = torch.softmax(model(torch.tensor(X_te, dtype=torch.float32, device=device)), dim=-1).cpu().numpy()
+        return align_proba(p_va, np.arange(p_va.shape[1]), n_classes), align_proba(p_te, np.arange(p_te.shape[1]), n_classes)
     except Exception:
         from sklearn.neural_network import MLPClassifier
 
-        mlp_e = MLPClassifier(hidden_layer_sizes=(32, 16), alpha=1.5, max_iter=300, early_stopping=True, random_state=42).fit(Xp_tr, y_emo_tr)
-        mlp_g = MLPClassifier(hidden_layer_sizes=(24, 12), alpha=1.5, max_iter=300, early_stopping=True, random_state=42).fit(Xp_tr, y_g_tr)
+        mlp = MLPClassifier(hidden_layer_sizes=(64, 32), alpha=1.0, max_iter=300, early_stopping=True, random_state=seed).fit(X_tr, y_tr)
         return (
-            mlp_e.predict_proba(Xp_va), mlp_g.predict_proba(Xp_va)[:, -1],
-            mlp_e.predict_proba(Xp_te), mlp_g.predict_proba(Xp_te)[:, -1],
-            mlp_e.predict_proba(Xp_all), mlp_g.predict_proba(Xp_all)[:, -1],
+            align_proba(mlp.predict_proba(X_va), mlp.classes_, n_classes),
+            align_proba(mlp.predict_proba(X_te), mlp.classes_, n_classes),
         )
 
 
-def predict_from_physiology_only(patient_phys_df: pd.DataFrame, bundle_path: Union[str, Path]) -> pd.DataFrame:
-    """Predicts patient emotions using ONLY physiological columns (zero context tags needed)."""
-    with open(bundle_path, "rb") as f:
-        bundle = pickle.load(f)
-
-    sel_phys: List[str] = bundle["sel_phys"]
-    mod_groups: Dict[str, List[str]] = bundle["mod_groups"]
-    emotions: List[str] = bundle["emotions"]
-    phys_imp: SimpleImputer = bundle["phys_imp"]
-    phys_sc: StandardScaler = bundle["phys_sc"]
-    best_th: float = bundle["best_guilt_threshold"]
-
-    work = patient_phys_df.copy()
-    for col in sel_phys:
-        if col not in work.columns:
-            work[col] = np.nan
-
-    if "participant_id" in work.columns and len(work) >= 2:
-        work_z = zscore_within_participant(work, sel_phys)
-    else:
-        work_z = work[sel_phys].apply(pd.to_numeric, errors="coerce")
-
-    scaled = phys_sc.transform(phys_imp.transform(work_z[sel_phys]))
-    miss_blocks = []
-    for key in ("eeg", "gsr", "ecg", "resp"):
-        present = [c for c in mod_groups[key] if c in work.columns]
-        if present:
-            miss_blocks.append((1.0 - work[present].notna().mean(axis=1).to_numpy())[:, None])
-        else:
-            miss_blocks.append(np.ones((len(work), 1), dtype=float))
-    X_new = np.hstack([scaled, np.hstack(miss_blocks)])
-
+def compute_pairwise_all_vs_all(y_true: np.ndarray, proba: np.ndarray, emotions: List[str]) -> pd.DataFrame:
+    """Computes binary ROC-AUC for every emotion pair (i vs j) on held-out test trials."""
     n_c = len(emotions)
-    p_gbdt = align_probabilities(bundle["gbdt_emo"].predict_proba(X_new), bundle["gbdt_emo"].classes_, n_c)
-    p_rf = align_probabilities(bundle["rf_emo"].predict_proba(X_new), bundle["rf_emo"].classes_, n_c)
-    p_lr = align_probabilities(bundle["lr_emo"].predict_proba(X_new), bundle["lr_emo"].classes_, n_c)
-    p_ens = 0.40 * p_gbdt + 0.30 * p_rf + 0.30 * p_lr
-
-    g_ens = (
-        0.40 * bundle["gbdt_g"].predict_proba(X_new)[:, -1]
-        + 0.30 * bundle["rf_g"].predict_proba(X_new)[:, -1]
-        + 0.30 * bundle["lr_g"].predict_proba(X_new)[:, -1]
-    )
-
-    top_k = min(3, n_c)
-    top3_str = [
-        " | ".join([f"{emotions[k]} ({p_ens[i, k] * 100:.1f}%)" for k in np.argsort(p_ens[i])[::-1][:top_k]])
-        for i in range(len(p_ens))
-    ]
-    out = pd.DataFrame(index=work.index)
-    if "participant_id" in work.columns:
-        out["participant_id"] = work["participant_id"]
-    out["predicted_feeling"] = [emotions[int(i)] for i in p_ens.argmax(axis=1)]
-    out["confidence_pct"] = np.round(p_ens.max(axis=1) * 100.0, 2)
-    out["top3_feelings_pct"] = top3_str
-    out["guilt_prob_pct"] = np.round(g_ens * 100.0, 2)
-    out["guilt_flag"] = g_ens >= best_th
-    for idx_e, emo in enumerate(emotions):
-        out[f"prob_{emo}_pct"] = np.round(p_ens[:, idx_e] * 100.0, 2)
-    return out
+    mat = pd.DataFrame(np.nan, index=emotions, columns=emotions, dtype=float)
+    for idx in range(n_c):
+        mat.iloc[idx, idx] = 1.0
+    for i, j in combinations(range(n_c), 2):
+        mask = (y_true == i) | (y_true == j)
+        if mask.sum() < 4:
+            continue
+        y_bin = (y_true[mask] == i).astype(int)
+        if len(np.unique(y_bin)) < 2:
+            continue
+        p_i = proba[mask, i]
+        p_j = proba[mask, j]
+        denom = p_i + p_j
+        cond_prob = np.where(denom > 0, p_i / np.where(denom > 0, denom, 1.0), 0.5)
+        try:
+            auc_ij = round(float(roc_auc_score(y_bin, cond_prob)), 4)
+            mat.iloc[i, j] = auc_ij
+            mat.iloc[j, i] = auc_ij
+        except Exception:
+            continue
+    return mat
 
 
-def run_context_guided_pipeline(
+def compute_signal_auc_loss(
+    X_te: np.ndarray,
+    y_te: np.ndarray,
+    proba_base: np.ndarray,
+    feature_cols: List[str],
+    signal_groups: Dict[str, List[str]],
+    predict_fn,
+    seed: int = 0,
+    n_repeats: int = 10,
+) -> pd.DataFrame:
+    """Measures Macro ROC-AUC lost on held-out test trials when each signal group is shuffled."""
+    rng = np.random.default_rng(seed)
+    base_auc = float(roc_auc_score(y_te, proba_base, multi_class="ovr", average="macro"))
+    rows = []
+    for sig in SIGNALS:
+        idx = [feature_cols.index(c) for c in signal_groups.get(sig, []) if c in feature_cols]
+        if not idx:
+            rows.append({"Signal": sig, "Features": 0, "Mean_Macro_AUC_Lost": np.nan, "Std_Macro_AUC_Lost": np.nan})
+            continue
+        losses = []
+        for _ in range(n_repeats):
+            X_shuf = X_te.copy()
+            perm = rng.permutation(len(X_shuf))
+            X_shuf[:, idx] = X_shuf[perm][:, idx]
+            p_shuf = predict_fn(X_shuf)
+            try:
+                auc_shuf = float(roc_auc_score(y_te, p_shuf, multi_class="ovr", average="macro"))
+                losses.append(base_auc - auc_shuf)
+            except Exception:
+                continue
+        rows.append({
+            "Signal": sig,
+            "Features": len(idx),
+            "Mean_Macro_AUC_Lost": round(float(np.mean(losses)), 4) if losses else np.nan,
+            "Std_Macro_AUC_Lost": round(float(np.std(losses)), 4) if losses else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def run_all_vs_all_pipeline(
     data_dir: Union[str, Path],
     out_dir: Union[str, Path],
     explicit_csv: Optional[Union[str, Path]] = None,
@@ -404,293 +356,213 @@ def run_context_guided_pipeline(
     status_lines: List[str] = [
         f"data_dir={data_dir}",
         f"out_dir={out_dir}",
-        "mode=CONTEXT_GUIDED_DISTILLATION_PHYS_ONLY_INFERENCE",
+        "mode=ALL_VS_ALL_PHYSIOLOGY_ONLY",
     ]
 
     try:
-        csv_path = discover_physiology_csv(data_dir, out_dir, Path(explicit_csv) if explicit_csv else None)
+        csv_path = discover_input_csv(data_dir, out_dir, Path(explicit_csv) if explicit_csv else None)
         if csv_path is None:
-            msg = (
-                "No CSV containing physiological columns (alina.*, gift.*, camille.*, xm.*) was found "
-                f"in `{data_dir}`, `{Path(__file__).resolve().parent}`, or `{out_dir}`. "
-                "Include `all_features_with_relevant_tags.csv` or `all_features.csv` in your repo or `--data`."
-            )
+            msg = f"No physiological feature CSV found in `{data_dir}`, `{Path(__file__).resolve().parent}`, or `{out_dir}`."
             status_lines.append("status=NO_PHYSIOLOGY_CSV_FOUND")
-            status_lines.append(f"detail={msg}")
-            (out_dir / "context_guided_phys_report.md").write_text(f"# Run Notice\n\n{msg}\n", encoding="utf-8")
+            (out_dir / "all_vs_all_report.md").write_text(f"# All-vs-All Run Notice\n\n{msg}\n", encoding="utf-8")
             pd.DataFrame([{"status": "no_physiology_csv_found", "detail": msg}]).to_csv(
-                out_dir / "context_guided_comparison.csv", index=False
+                out_dir / "all_vs_all_model_comparison.csv", index=False
             )
             (out_dir / "habs_run_status.txt").write_text("\n".join(status_lines) + "\n", encoding="utf-8")
             print(msg)
             return
 
         status_lines.append(f"input_csv={csv_path}")
-        work = pd.read_csv(csv_path)
+        df = pd.read_csv(csv_path)
 
-        if "participant_id" not in work.columns:
-            work["participant_id"] = [f"P{(i // 20) + 1:03d}" for i in range(len(work))]
-        work["participant_id"] = work["participant_id"].fillna("P000").astype(str).str.strip().str.upper()
+        if "participant_id" not in df.columns:
+            df["participant_id"] = [f"P{(i // 20) + 1:03d}" for i in range(len(df))]
+        df["participant_id"] = df["participant_id"].fillna("P000").astype(str).str.strip().str.upper()
 
-        if "final_emotion_label" not in work.columns:
-            raise ValueError("Input CSV must contain `final_emotion_label`.")
-        work["final_emotion_label"] = work["final_emotion_label"].fillna("").astype(str).str.strip().str.lower()
-        before_n = len(work)
-        work = work[~work["final_emotion_label"].isin(NON_EMOTION_LABELS)].reset_index(drop=True)
-        dropped_n = before_n - len(work)
-        status_lines.append(f"filtered_non_emotion_rows={dropped_n}")
+        emo_series = extract_emotion_column(df)
+        df["emotion_all_vs_all"] = emo_series
+        df = df[~df["emotion_all_vs_all"].isin(NON_EMOTION_LABELS)].reset_index(drop=True)
 
-        if "guilt_reported" not in work.columns:
-            work["guilt_reported"] = work["final_emotion_label"] == "guilt"
-        work["guilt_reported"] = work["guilt_reported"].fillna(False).astype(bool)
+        signal_groups, feature_cols = detect_signal_features(df)
+        if not feature_cols:
+            raise ValueError("No physiological signal features found in CSV.")
 
-        mod_groups = detect_physiology_columns(work)
-        all_phys_cols = mod_groups["eeg"] + mod_groups["gsr"] + mod_groups["ecg"] + mod_groups["resp"]
+        valid_flags = [f"{s}_valid" for s in SIGNALS if f"{s}_valid" in df.columns]
+        if valid_flags:
+            for vf in valid_flags:
+                df[vf] = as_bool(df[vf])
+            any_valid = df[valid_flags].any(axis=1)
+        else:
+            any_valid = df[feature_cols].notna().any(axis=1)
+        df = df[any_valid].reset_index(drop=True)
 
-        # Context columns (USED ONLY BY TEACHER DURING TRAINING — NEVER AT TEST/INFERENCE)
-        if "default_emotion_label" not in work.columns:
-            work["default_emotion_label"] = "unknown"
-        work["default_emotion_label"] = work["default_emotion_label"].fillna("unknown").astype(str).str.strip().str.lower()
-        if "video_theme" not in work.columns:
-            work["video_theme"] = (
-                work["video"].fillna("unknown").astype(str).str.replace(r"_[0-9]+\.mp4$", "", regex=True)
-                if "video" in work.columns else "unknown"
-            )
-        work["video_theme"] = work["video_theme"].fillna("unknown").astype(str).str.strip().str.lower()
-        if "guilt_video" not in work.columns:
-            work["guilt_video"] = work["default_emotion_label"] == "guilt"
-        work["guilt_video"] = work["guilt_video"].fillna(False).astype(bool)
-
-        ctx_cat_cols = ["video_theme", "default_emotion_label", "guilt_video"]
-        ctx_num_cols = [c for c in ["rating_valence", "rating_arousal", "rating_dominance"] if c in work.columns]
-
-        existing_splits = set(work["split"].dropna().astype(str).str.strip().str.lower()) if "split" in work.columns else set()
+        # Participant-grouped train / validation / test split (unseen participants in test)
+        existing_splits = set(df["split"].dropna().astype(str).str.strip().str.lower()) if "split" in df.columns else set()
         if not {"train", "test"}.issubset(existing_splits):
-            if work["participant_id"].nunique() >= 3:
-                gss1 = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=42)
-                tr_va_idx, te_idx = next(gss1.split(work, groups=work["participant_id"]))
-                work["split"] = "train"
-                work.loc[work.index[te_idx], "split"] = "test"
-                tr_va_df = work.iloc[tr_va_idx]
+            if df["participant_id"].nunique() >= 3:
+                gss1 = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=0)
+                tr_va_idx, te_idx = next(gss1.split(df, groups=df["participant_id"]))
+                df["split"] = "train"
+                df.loc[df.index[te_idx], "split"] = "test"
+                tr_va_df = df.iloc[tr_va_idx]
                 if tr_va_df["participant_id"].nunique() >= 3:
-                    gss2 = GroupShuffleSplit(n_splits=1, test_size=0.18, random_state=42)
+                    gss2 = GroupShuffleSplit(n_splits=1, test_size=0.18, random_state=0)
                     _, va_rel = next(gss2.split(tr_va_df, groups=tr_va_df["participant_id"]))
-                    work.loc[tr_va_df.index[va_rel], "split"] = "validation"
+                    df.loc[tr_va_df.index[va_rel], "split"] = "validation"
             else:
-                n = len(work)
+                n = len(df)
                 n_tr = max(1, int(0.7 * n))
                 n_va = max(1, int(0.15 * n))
-                work["split"] = ["train"] * n_tr + ["validation"] * n_va + ["test"] * max(0, n - n_tr - n_va)
-        work["split"] = work["split"].fillna("train").astype(str).str.strip().str.lower()
+                df["split"] = ["train"] * n_tr + ["validation"] * n_va + ["test"] * max(0, n - n_tr - n_va)
+        df["split"] = df["split"].fillna("train").astype(str).str.strip().str.lower()
 
-        df_z = work.copy()
-        df_z[all_phys_cols + ctx_num_cols] = zscore_within_participant(work, all_phys_cols + ctx_num_cols)
+        Z = standardize_within_session(df, feature_cols)
+        imp = SimpleImputer(strategy="constant", fill_value=0.0)
+        X_all = imp.fit_transform(Z.to_numpy(dtype=float))
 
-        tr_m = df_z["split"] == "train"
-        va_m = df_z["split"] == "validation"
-        te_m = df_z["split"] == "test"
+        tr_m = (df["split"] == "train").to_numpy()
+        va_m = (df["split"] == "validation").to_numpy()
+        te_m = (df["split"] == "test").to_numpy()
         if not va_m.any():
             va_m = te_m if te_m.any() else tr_m
         if not te_m.any():
             te_m = va_m
 
-        emotions = sorted(df_z["final_emotion_label"].unique())
+        emotions = sorted(df["emotion_all_vs_all"].unique())
         emo_to_idx = {e: i for i, e in enumerate(emotions)}
-        n_emotions = len(emotions)
+        n_classes = len(emotions)
 
-        y_emo_tr = df_z.loc[tr_m, "final_emotion_label"].map(emo_to_idx).to_numpy()
-        y_emo_va = df_z.loc[va_m, "final_emotion_label"].map(emo_to_idx).to_numpy()
-        y_emo_te = df_z.loc[te_m, "final_emotion_label"].map(emo_to_idx).to_numpy()
+        y_all = df["emotion_all_vs_all"].map(emo_to_idx).to_numpy()
+        X_tr, y_tr = X_all[tr_m], y_all[tr_m]
+        X_va, y_va = X_all[va_m], y_all[va_m]
+        X_te, y_te = X_all[te_m], y_all[te_m]
 
-        y_g_tr = df_z.loc[tr_m, "guilt_reported"].astype(int).to_numpy()
-        y_g_va = df_z.loc[va_m, "guilt_reported"].astype(int).to_numpy()
-        y_g_te = df_z.loc[te_m, "guilt_reported"].astype(int).to_numpy()
+        # 1. Random Forest (300 trees, min_samples_leaf=5, balanced)
+        rf = RandomForestClassifier(
+            n_estimators=300, min_samples_leaf=5, class_weight="balanced", n_jobs=-1, random_state=0
+        ).fit(X_tr, y_tr)
+        p_rf_va = align_proba(rf.predict_proba(X_va), rf.classes_, n_classes)
+        p_rf_te = align_proba(rf.predict_proba(X_te), rf.classes_, n_classes)
 
-        sel_eeg = select_top_k_features(df_z.loc[tr_m], y_emo_tr, mod_groups["eeg"], min(16, len(mod_groups["eeg"])))
-        sel_gsr = select_top_k_features(df_z.loc[tr_m], y_emo_tr, mod_groups["gsr"], min(8, len(mod_groups["gsr"])))
-        sel_ecg = select_top_k_features(df_z.loc[tr_m], y_emo_tr, mod_groups["ecg"], min(8, len(mod_groups["ecg"])))
-        sel_resp = mod_groups["resp"]
-        sel_phys = sel_eeg + sel_gsr + sel_ecg + sel_resp
+        # 2. Regularized Logistic Regression (C=0.1, balanced)
+        lr = LogisticRegression(C=0.1, class_weight="balanced", max_iter=5000).fit(X_tr, y_tr)
+        p_lr_va = align_proba(lr.predict_proba(X_va), lr.classes_, n_classes)
+        p_lr_te = align_proba(lr.predict_proba(X_te), lr.classes_, n_classes)
 
-        phys_imp = SimpleImputer(strategy="constant", fill_value=0.0).fit(df_z.loc[tr_m, sel_phys])
-        phys_sc = StandardScaler().fit(phys_imp.transform(df_z.loc[tr_m, sel_phys]))
+        # 3. HistGradientBoosting (GBDT)
+        gbdt = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=0).fit(X_tr, y_tr)
+        p_gbdt_va = align_proba(gbdt.predict_proba(X_va), gbdt.classes_, n_classes)
+        p_gbdt_te = align_proba(gbdt.predict_proba(X_te), gbdt.classes_, n_classes)
 
-        def build_phys_only(mask: pd.Series) -> np.ndarray:
-            scaled = phys_sc.transform(phys_imp.transform(df_z.loc[mask, sel_phys]))
-            miss = []
-            for key in ("eeg", "gsr", "ecg", "resp"):
-                cols = mod_groups[key]
-                miss.append(
-                    (1.0 - work.loc[mask, cols].notna().mean(axis=1).to_numpy())[:, None]
-                    if cols else np.ones((int(mask.sum()), 1), dtype=float)
-                )
-            return np.hstack([scaled, np.hstack(miss)])
+        # 4. PyTorch Neural Network (PhysAllVsAllNet)
+        p_nn_va, p_nn_te = fit_neural_all_vs_all(X_tr, y_tr, X_va, y_va, X_te, n_classes=n_classes, seed=0)
 
-        Xp_tr = build_phys_only(tr_m)
-        Xp_va = build_phys_only(va_m)
-        Xp_te = build_phys_only(te_m)
-        Xp_all = build_phys_only(pd.Series(True, index=work.index))
+        # 5. All-vs-All Blend Ensemble
+        p_ens_te = 0.30 * p_rf_te + 0.25 * p_lr_te + 0.25 * p_gbdt_te + 0.20 * p_nn_te
 
-        # --- TEACHER MODEL (Training split ONLY: Physiology + Context) ---
-        ctx_pre = ColumnTransformer([
-            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ctx_cat_cols),
-            ("num", Pipeline([("imp", SimpleImputer(strategy="constant", fill_value=0.0)), ("sc", StandardScaler())]), ctx_num_cols),
-        ])
-        Xctx_tr = ctx_pre.fit_transform(df_z.loc[tr_m, ctx_cat_cols + ctx_num_cols])
-        X_teacher_tr = np.hstack([Xp_tr, Xctx_tr])
-
-        teacher_emo = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=42).fit(X_teacher_tr, y_emo_tr)
-        teacher_g = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=42).fit(X_teacher_tr, y_g_tr)
-        soft_emo_tr = align_probabilities(teacher_emo.predict_proba(X_teacher_tr), teacher_emo.classes_, n_emotions)
-        soft_g_tr = teacher_g.predict_proba(X_teacher_tr)[:, -1]
-
-        # --- STUDENT MODELS (Test & Inference use PHYSIOLOGY ONLY) ---
-        p_stu_va, g_stu_va, p_stu_te, g_stu_te, p_stu_all, g_stu_all = fit_distilled_student_net(
-            Xp_tr, y_emo_tr, y_g_tr, soft_emo_tr, soft_g_tr,
-            Xp_va, y_emo_va, y_g_va, Xp_te, Xp_all,
-            mod_dims=(len(sel_eeg), len(sel_gsr), len(sel_ecg), len(sel_resp)),
-            n_emotions=n_emotions,
-        )
-        p_stu_va = align_probabilities(p_stu_va, np.arange(p_stu_va.shape[1]), n_emotions)
-        p_stu_te = align_probabilities(p_stu_te, np.arange(p_stu_te.shape[1]), n_emotions)
-        p_stu_all = align_probabilities(p_stu_all, np.arange(p_stu_all.shape[1]), n_emotions)
-
-        gbdt_emo = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=42).fit(Xp_tr, y_emo_tr)
-        gbdt_g = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=42).fit(Xp_tr, y_g_tr)
-        p_gbdt_va = align_probabilities(gbdt_emo.predict_proba(Xp_va), gbdt_emo.classes_, n_emotions)
-        p_gbdt_te = align_probabilities(gbdt_emo.predict_proba(Xp_te), gbdt_emo.classes_, n_emotions)
-        p_gbdt_all = align_probabilities(gbdt_emo.predict_proba(Xp_all), gbdt_emo.classes_, n_emotions)
-        g_gbdt_va, g_gbdt_te, g_gbdt_all = gbdt_g.predict_proba(Xp_va)[:, -1], gbdt_g.predict_proba(Xp_te)[:, -1], gbdt_g.predict_proba(Xp_all)[:, -1]
-
-        rf_emo = RandomForestClassifier(n_estimators=250, min_samples_leaf=5, class_weight="balanced_subsample", random_state=42, n_jobs=-1).fit(Xp_tr, y_emo_tr)
-        rf_g = RandomForestClassifier(n_estimators=250, min_samples_leaf=5, class_weight="balanced_subsample", random_state=42, n_jobs=-1).fit(Xp_tr, y_g_tr)
-        p_rf_va = align_probabilities(rf_emo.predict_proba(Xp_va), rf_emo.classes_, n_emotions)
-        p_rf_te = align_probabilities(rf_emo.predict_proba(Xp_te), rf_emo.classes_, n_emotions)
-        p_rf_all = align_probabilities(rf_emo.predict_proba(Xp_all), rf_emo.classes_, n_emotions)
-        g_rf_va, g_rf_te, g_rf_all = rf_g.predict_proba(Xp_va)[:, -1], rf_g.predict_proba(Xp_te)[:, -1], rf_g.predict_proba(Xp_all)[:, -1]
-
-        lr_emo = LogisticRegression(C=0.25, class_weight="balanced", max_iter=2000).fit(Xp_tr, y_emo_tr)
-        lr_g = LogisticRegression(C=0.25, class_weight="balanced", max_iter=2000).fit(Xp_tr, y_g_tr)
-        p_lr_va = align_probabilities(lr_emo.predict_proba(Xp_va), lr_emo.classes_, n_emotions)
-        p_lr_te = align_probabilities(lr_emo.predict_proba(Xp_te), lr_emo.classes_, n_emotions)
-        p_lr_all = align_probabilities(lr_emo.predict_proba(Xp_all), lr_emo.classes_, n_emotions)
-        g_lr_va, g_lr_te, g_lr_all = lr_g.predict_proba(Xp_va)[:, -1], lr_g.predict_proba(Xp_te)[:, -1], lr_g.predict_proba(Xp_all)[:, -1]
-
-        p_ens_te = 0.35 * p_stu_te + 0.25 * p_gbdt_te + 0.20 * p_rf_te + 0.20 * p_lr_te
-        p_ens_all = 0.35 * p_stu_all + 0.25 * p_gbdt_all + 0.20 * p_rf_all + 0.20 * p_lr_all
-        g_ens_va = 0.35 * g_stu_va + 0.25 * g_gbdt_va + 0.20 * g_rf_va + 0.20 * g_lr_va
-        g_ens_te = 0.35 * g_stu_te + 0.25 * g_gbdt_te + 0.20 * g_rf_te + 0.20 * g_lr_te
-        g_ens_all = 0.35 * g_stu_all + 0.25 * g_gbdt_all + 0.20 * g_rf_all + 0.20 * g_lr_all
-
-        best_th, best_f1 = 0.50, -1.0
-        if len(np.unique(y_g_va)) > 1:
-            for th in np.linspace(0.20, 0.80, 61):
-                sc = f1_score(y_g_va, (g_ens_va >= th).astype(int), zero_division=0)
-                if sc > best_f1:
-                    best_f1 = sc
-                    best_th = float(th)
-
-        with open(out_dir / "distilled_phys_bundle.pkl", "wb") as f:
-            pickle.dump({
-                "sel_phys": sel_phys,
-                "mod_groups": mod_groups,
-                "emotions": emotions,
-                "phys_imp": phys_imp,
-                "phys_sc": phys_sc,
-                "gbdt_emo": gbdt_emo, "gbdt_g": gbdt_g,
-                "rf_emo": rf_emo, "rf_g": rf_g,
-                "lr_emo": lr_emo, "lr_g": lr_g,
-                "best_guilt_threshold": best_th,
-            }, f)
+        model_outputs = {
+            "1. RandomForest (300 trees)": p_rf_te,
+            "2. LogisticRegression (C=0.1)": p_lr_te,
+            "3. HistGradientBoosting (GBDT)": p_gbdt_te,
+            "4. PhysAllVsAllNet (PyTorch)": p_nn_te,
+            "5. AllVsAllEnsemble (Blended)": p_ens_te,
+        }
 
         comp_rows = []
-        for name, pe, ge in [
-            ("1. DistilledPhysNet (Context-Guided Student)", p_stu_te, g_stu_te),
-            ("2. HistGradientBoosting (Phys-Only)", p_gbdt_te, g_gbdt_te),
-            ("3. RandomForest (Phys-Only)", p_rf_te, g_rf_te),
-            ("4. LogisticRegression (Phys-Only)", p_lr_te, g_lr_te),
-            ("5. Phys-Only MetaEnsemble (All 4)", p_ens_te, g_ens_te),
-        ]:
-            pred_i = pe.argmax(axis=1)
+        top_k = min(3, n_classes)
+        for name, pe in model_outputs.items():
+            pred_cls = pe.argmax(axis=1)
             try:
-                m_auc = float(roc_auc_score(y_emo_te, pe, multi_class="ovr", average="macro"))
+                macro_auc = float(roc_auc_score(y_te, pe, multi_class="ovr", average="macro"))
             except Exception:
-                m_auc = np.nan
+                macro_auc = np.nan
             try:
-                g_auc = float(roc_auc_score(y_g_te, ge)) if len(np.unique(y_g_te)) > 1 else np.nan
+                weighted_auc = float(roc_auc_score(y_te, pe, multi_class="ovr", average="weighted"))
             except Exception:
-                g_auc = np.nan
-            top_k = min(3, n_emotions)
-            top3 = float(np.mean([y_emo_te[i] in np.argsort(pe[i])[::-1][:top_k] for i in range(len(y_emo_te))])) * 100.0
+                weighted_auc = np.nan
+            bal_acc = float(balanced_accuracy_score(y_te, pred_cls)) * 100.0
+            macro_f1 = float(f1_score(y_te, pred_cls, average="macro", zero_division=0)) * 100.0
+            top3_acc = float(np.mean([y_te[i] in np.argsort(pe[i])[::-1][:top_k] for i in range(len(y_te))])) * 100.0
             comp_rows.append({
                 "Model": name,
-                "Macro_AUC": round(m_auc, 4) if not np.isnan(m_auc) else np.nan,
-                "Guilt_AUC": round(g_auc, 4) if not np.isnan(g_auc) else np.nan,
-                "Balanced_Acc_Pct": round(float(balanced_accuracy_score(y_emo_te, pred_i) * 100.0), 2),
-                "Top3_Acc_Pct": round(top3, 2),
+                "Macro_AUC_OvR": round(macro_auc, 4) if not np.isnan(macro_auc) else np.nan,
+                "Weighted_AUC_OvR": round(weighted_auc, 4) if not np.isnan(weighted_auc) else np.nan,
+                "Balanced_Acc_Pct": round(bal_acc, 2),
+                "Macro_F1_Pct": round(macro_f1, 2),
+                "Top3_Acc_Pct": round(top3_acc, 2),
             })
         comp_df = pd.DataFrame(comp_rows)
-        comp_df.to_csv(out_dir / "context_guided_comparison.csv", index=False)
+        comp_df.to_csv(out_dir / "all_vs_all_model_comparison.csv", index=False)
 
-        pred_te = p_ens_te.argmax(axis=1)
-        emo_rows = []
+        # Per-emotion One-vs-Rest report on held-out test trials
+        pred_ens_te = p_ens_te.argmax(axis=1)
+        per_emo_rows = []
         for idx_e, emo in enumerate(emotions):
-            m_e = y_emo_te == idx_e
+            m_e = y_te == idx_e
             try:
                 ovr_auc = float(roc_auc_score(m_e.astype(int), p_ens_te[:, idx_e])) if len(np.unique(m_e)) > 1 else np.nan
             except Exception:
                 ovr_auc = np.nan
-            emo_rows.append({
+            per_emo_rows.append({
                 "Emotion": emo,
                 "Test_Trials": int(m_e.sum()),
                 "Actual_Pct": round(float(m_e.mean() * 100.0), 2),
-                "Detected_Share_Pct": round(float((pred_te == idx_e).mean() * 100.0), 2),
+                "Predicted_Share_Pct": round(float((pred_ens_te == idx_e).mean() * 100.0), 2),
                 "Mean_Prob_Pct": round(float(p_ens_te[:, idx_e].mean() * 100.0), 2),
                 "OneVsRest_AUC": round(ovr_auc, 4) if not np.isnan(ovr_auc) else np.nan,
             })
-        emo_df = pd.DataFrame(emo_rows).sort_values("OneVsRest_AUC", ascending=False, na_position="last").reset_index(drop=True)
-        emo_df.to_csv(out_dir / "context_guided_emotion_percentages.csv", index=False)
+        per_emo_df = pd.DataFrame(per_emo_rows).sort_values("OneVsRest_AUC", ascending=False, na_position="last").reset_index(drop=True)
+        per_emo_df.to_csv(out_dir / "all_vs_all_per_emotion_auc.csv", index=False)
 
-        feat_df = pd.DataFrame({
-            "Physiological_Feature": sel_phys + ["missing_eeg", "missing_gsr", "missing_ecg", "missing_resp"],
-            "Emotion_Importance": np.round(rf_emo.feature_importances_, 5),
-            "Guilt_Importance": np.round(rf_g.feature_importances_, 5),
-        }).sort_values("Emotion_Importance", ascending=False).reset_index(drop=True)
-        feat_df.to_csv(out_dir / "context_guided_top_phys_features.csv", index=False)
+        # Pairwise All-vs-All AUC matrix
+        pair_df = compute_pairwise_all_vs_all(y_te, p_ens_te, emotions)
+        pair_df.to_csv(out_dir / "all_vs_all_pairwise_auc.csv")
 
-        top_k = min(3, n_emotions)
-        top3_all = [
-            " | ".join([f"{emotions[k]} ({p_ens_all[i, k] * 100:.1f}%)" for k in np.argsort(p_ens_all[i])[::-1][:top_k]])
-            for i in range(len(p_ens_all))
-        ]
-        keep_meta = [c for c in ["participant_id", "day", "start_marker", "split", "final_emotion_label", "guilt_reported"] if c in work.columns]
-        pred_out = work[keep_meta].copy()
-        pred_out["predicted_feeling"] = [emotions[int(i)] for i in p_ens_all.argmax(axis=1)]
-        pred_out["confidence_pct"] = np.round(p_ens_all.max(axis=1) * 100.0, 2)
-        pred_out["top3_feelings_pct"] = top3_all
-        pred_out["guilt_prob_pct"] = np.round(g_ens_all * 100.0, 2)
-        pred_out["guilt_flag"] = g_ens_all >= best_th
-        for idx_e, emo in enumerate(emotions):
-            pred_out[f"prob_{emo}_pct"] = np.round(p_ens_all[:, idx_e] * 100.0, 2)
-        pred_out.to_csv(out_dir / "context_guided_predictions_all_trials.csv", index=False)
+        # Full All-vs-All confusion matrix (rows = actual, cols = predicted)
+        cm = confusion_matrix(y_te, pred_ens_te, labels=np.arange(n_classes))
+        cm_df = pd.DataFrame(cm, index=[f"actual_{e}" for e in emotions], columns=[f"pred_{e}" for e in emotions])
+        cm_df.to_csv(out_dir / "all_vs_all_confusion_matrix.csv")
+
+        # Signal group permutation importance (using RandomForest on test split)
+        sig_df = compute_signal_auc_loss(
+            X_te,
+            y_te,
+            p_rf_te,
+            feature_cols,
+            signal_groups,
+            predict_fn=lambda arr: align_proba(rf.predict_proba(arr), rf.classes_, n_classes),
+            seed=0,
+            n_repeats=10,
+        )
+        sig_df.to_csv(out_dir / "all_vs_all_signal_importance.csv", index=False)
+
+        # Top individual physiological features from Random Forest
+        top_feat_df = pd.DataFrame({
+            "Feature": feature_cols,
+            "Signal": [c.split("_", 1)[0].lower() if c.split("_", 1)[0].lower() in SIGNALS else "phys" for c in feature_cols],
+            "RF_Importance": np.round(rf.feature_importances_, 5),
+        }).sort_values("RF_Importance", ascending=False).reset_index(drop=True)
+        top_feat_df.to_csv(out_dir / "all_vs_all_top_features.csv", index=False)
 
         report_md = (
-            "# Context-Guided Training -> Physiology-Only Prediction Report\n\n"
+            "# All-vs-All Physiological Emotion Detection Report\n\n"
             f"- Source CSV: `{csv_path.name}`\n"
-            f"- Total Trials: `{len(work)}` across `{work['participant_id'].nunique()}` patients "
-            f"(filtered `{dropped_n}` non-emotion rows)\n"
-            f"- Held-Out Test Trials: `{len(y_emo_te)}` across `{work.loc[te_m, 'participant_id'].nunique()}` unseen patients\n"
-            f"- Physiological Features Selected: EEG={len(sel_eeg)}, GSR={len(sel_gsr)}, ECG/HR={len(sel_ecg)}, Resp={len(sel_resp)}\n"
-            "- Training Strategy: Context-aware Teacher distills soft emotion probabilities into `DistilledPhysNet`\n"
-            "- Test & Prediction Strategy: **100% Physiology-Only** (zero video or rating tags passed at test time)\n\n"
-            "## 1. Physiology-Only Test Performance (Unseen Patients)\n"
+            f"- Emotions Evaluated (`{n_classes}` classes, All-vs-All): `{', '.join(emotions)}`\n"
+            f"- Physiological Features (`{len(feature_cols)}`): "
+            f"EEG={len(signal_groups['eeg'])}, ECG={len(signal_groups['ecg'])}, "
+            f"GSR={len(signal_groups['gsr'])}, Resp={len(signal_groups['resp'])}\n"
+            f"- Held-Out Test Trials: `{len(y_te)}` across `{df.loc[te_m, 'participant_id'].nunique()}` unseen participants\n"
+            "- Normalization: Within-session z-scoring (`[participant_id, day]`), invalid/missing -> `0.0`, physiology only\n\n"
+            "## 1. All-vs-All Multiclass Comparison (Unseen Test Participants)\n"
             f"{format_markdown_table(comp_df)}\n\n"
-            "## 2. Per-Emotion Detectability From Physiology Alone\n"
-            f"{format_markdown_table(emo_df)}\n\n"
-            "## 3. Top 12 Physiological Features\n"
-            f"{format_markdown_table(feat_df.head(12))}\n"
+            "## 2. Per-Emotion One-vs-Rest Performance\n"
+            f"{format_markdown_table(per_emo_df)}\n\n"
+            "## 3. Signal Group Importance (Macro AUC Lost When Shuffled)\n"
+            f"{format_markdown_table(sig_df)}\n\n"
+            "## 4. Top 12 Individual Physiological Features\n"
+            f"{format_markdown_table(top_feat_df.head(12))}\n"
         )
-        (out_dir / "context_guided_phys_report.md").write_text(report_md, encoding="utf-8")
+        (out_dir / "all_vs_all_report.md").write_text(report_md, encoding="utf-8")
         print(report_md)
         status_lines.append("status=SUCCESS")
 
@@ -698,25 +570,27 @@ def run_context_guided_pipeline(
         tb = traceback.format_exc()
         status_lines.append(f"status=ERROR: {exc}")
         status_lines.append(tb)
-        (out_dir / "context_guided_phys_report.md").write_text(f"# Run Error\n```text\n{tb}\n```\n", encoding="utf-8")
-        pd.DataFrame([{"status": "error", "message": str(exc)}]).to_csv(out_dir / "context_guided_comparison.csv", index=False)
+        (out_dir / "all_vs_all_report.md").write_text(f"# All-vs-All Run Error\n```text\n{tb}\n```\n", encoding="utf-8")
+        pd.DataFrame([{"status": "error", "message": str(exc)}]).to_csv(
+            out_dir / "all_vs_all_model_comparison.csv", index=False
+        )
         print(tb, file=sys.stderr)
 
     (out_dir / "habs_run_status.txt").write_text("\n".join(status_lines) + "\n", encoding="utf-8")
 
 
 def process(data_dir: Union[str, Path], out_dir: Union[str, Path]) -> None:
-    """Required HABS entrypoint: `from process import process`."""
-    run_context_guided_pipeline(data_dir=data_dir, out_dir=out_dir)
+    """HABS / Azure entrypoint (`from process import process`)."""
+    run_all_vs_all_pipeline(data_dir=data_dir, out_dir=out_dir)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Context-Guided Training -> Physiology-Only Emotion Detector")
+    parser = argparse.ArgumentParser(description="All-vs-All Physiological Emotion Detector")
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("GUILT_DATA_DIR", "./data")))
     parser.add_argument("--out", type=Path, default=Path(os.environ.get("GUILT_OUT_DIR", "./out")))
     parser.add_argument("--csv", type=Path, default=None)
     args, _ = parser.parse_known_args()
-    run_context_guided_pipeline(data_dir=args.data, out_dir=args.out, explicit_csv=args.csv)
+    run_all_vs_all_pipeline(data_dir=args.data, out_dir=args.out, explicit_csv=args.csv)
 
 
 if __name__ == "__main__":
