@@ -1,5 +1,5 @@
 """
-All-vs-All Physiological Emotion Detector (`process.py`)
+Leak-Free All-vs-All Physiological Emotion Detector (`process.py`)
 
 Exposes `process(data_dir, out_dir)` for HABS / Azure (`from process import process`)
 and also runs standalone from the command line (`python process.py --data ./data --out ./out`).
@@ -29,11 +29,32 @@ warnings.filterwarnings("ignore")
 SIGNALS = ("eeg", "ecg", "gsr", "resp")
 NON_EMOTION_LABELS = {"", "nan", "none", "unknown", "testsubject", "test_subject", "test"}
 
-EXCLUDED_COLS = {
-    "participant_id", "day", "start_marker", "split", "video", "video_theme",
+BLOCKED_CSV_NAMES = {
+    "labels_train.csv",
+    "labels_test.csv",
+    "markers.csv",
+    "sample_submission.csv",
+}
+
+BLOCKED_CSV_PREFIXES = (
+    "all_vs_all_",
+    "final_",
+    "context_guided_",
+    "pure_phys_",
+    "gated_emotion_",
+    "all_models_",
+    "all_architectures_",
+    "two_models_",
+    "habs_",
+    "participant_id_day_",
+)
+
+LEAKY_OR_META_COLS = {
+    "participant_id", "day", "start_marker", "end_marker", "marker", "cohort",
+    "split", "video", "video_theme", "design", "session", "trial", "trial_id",
     "default_emotion", "default_emotion_label", "final_emotion_label",
     "reported_emotion", "reported_emotion_1", "reported_emotion_2", "reported_emotion_3",
-    "guilt_video", "guilt_reported", "guilt_rank", "design",
+    "guilt_video", "guilt_reported", "guilt_rank",
     "rating_valence", "rating_arousal", "rating_dominance",
     "eeg_valid", "gsr_valid", "ecg_valid", "resp_valid",
     "status", "detail",
@@ -70,40 +91,40 @@ def format_markdown_table(df: pd.DataFrame) -> str:
 
 def detect_signal_features(df: pd.DataFrame) -> Tuple[Dict[str, List[str]], List[str]]:
     """
-    Detects physiological columns grouped by `eeg`, `ecg`, `gsr`, and `resp`.
-    If no explicit signal prefixes match, falls back to numeric non-metadata feature columns.
+    Strictly extracts physiological sensor features grouped into `eeg`, `ecg`, `gsr`, and `resp`.
+    Never falls back to arbitrary numeric columns (so `end_marker` or `cohort` can never leak).
     """
     groups: Dict[str, List[str]] = {s: [] for s in SIGNALS}
     for c in df.columns:
-        if c in EXCLUDED_COLS or c.endswith("_valid") or c.startswith("reported_emotion"):
+        cl = c.strip().lower()
+        if cl in LEAKY_OR_META_COLS or cl.endswith("_valid") or cl.startswith("reported_emotion"):
             continue
-        cl = c.lower()
+        if "marker" in cl or "cohort" in cl or "rating_" in cl or "guilt_" in cl:
+            continue
+
         if cl.startswith("eeg_") or any(cl.startswith(p) for p in ("gift.eeg_", "camille.eeg_", "alina.eeg_", "xm.eeg_")):
             groups["eeg"].append(c)
-        elif cl.startswith(("ecg_", "hr_", "rmssd")) or any(cl.startswith(p) for p in ("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_")) or "rmssd" in cl:
+        elif (
+            cl.startswith(("ecg_", "hr_", "rmssd"))
+            or any(cl.startswith(p) for p in ("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_"))
+            or "rmssd" in cl
+        ):
             groups["ecg"].append(c)
-        elif cl.startswith(("gsr_", "scr_")) or cl in ("gsr", "scr") or any(cl.startswith(p) for p in ("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_")):
+        elif (
+            cl.startswith(("gsr_", "scr_"))
+            or cl in ("gsr", "scr")
+            or any(cl.startswith(p) for p in ("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_"))
+        ):
             groups["gsr"].append(c)
         elif cl.startswith("resp_") or any(cl.startswith(p) for p in ("xm.resp_", "alina.resp_", "gift.resp_")):
             groups["resp"].append(c)
 
     ordered = [c for s in SIGNALS for c in groups[s]]
-    if ordered:
-        return groups, ordered
-
-    fallback_cols: List[str] = []
-    for c in df.columns:
-        if c in EXCLUDED_COLS or c.endswith("_valid") or c.startswith("reported_emotion"):
-            continue
-        if pd.api.types.is_numeric_dtype(df[c]):
-            fallback_cols.append(c)
-    if fallback_cols:
-        groups["eeg"] = fallback_cols
-    return groups, fallback_cols
+    return groups, ordered
 
 
-def has_label_or_feature_columns(cols: List[str]) -> bool:
-    col_set = {c.lower() for c in cols}
+def has_label_column(cols: List[str]) -> bool:
+    col_set = {c.strip().lower() for c in cols}
     label_candidates = {
         "final_emotion_label", "reported_emotion_1", "reported_emotion",
         "default_emotion", "default_emotion_label", "guilt_reported",
@@ -111,19 +132,30 @@ def has_label_or_feature_columns(cols: List[str]) -> bool:
     return bool(col_set & label_candidates)
 
 
+def is_blocked_csv(path: Path) -> bool:
+    nm = path.name.lower()
+    if nm in BLOCKED_CSV_NAMES:
+        return True
+    if any(nm.startswith(pref) for pref in BLOCKED_CSV_PREFIXES):
+        return True
+    return False
+
+
 def discover_input_csv(data_dir: Path, out_dir: Path, explicit_csv: Optional[Path] = None) -> Optional[Path]:
-    """Searches recursively across data_dir, script dir, out_dir, and cwd for usable CSVs."""
+    """
+    Searches script directory (`/job`), working directory, `data_dir` (`/data`), and `out_dir`
+    for a real physiological feature CSV (strictly >= 3 physiological columns + emotion labels).
+    """
     preferred = [
-        "features.csv",
-        "all_features_with_relevant_tags.csv",
         "all_features.csv",
+        "all_features_with_relevant_tags.csv",
+        "features.csv",
         "all_features_full_tagged.csv",
         "features_of_interest_trials_final.csv",
-        "labels_train.csv",
     ]
     script_dir = Path(__file__).resolve().parent
     search_dirs: List[Path] = []
-    for d in (data_dir, script_dir, out_dir, Path(".")):
+    for d in (script_dir, Path("."), data_dir, out_dir):
         if d.exists() and d not in search_dirs:
             search_dirs.append(d)
 
@@ -133,35 +165,31 @@ def discover_input_csv(data_dir: Path, out_dir: Path, explicit_csv: Optional[Pat
 
     for base in search_dirs:
         for nm in preferred:
-            p = base / nm
-            if p.exists() and p.is_file() and p not in all_csvs:
-                all_csvs.append(p)
+            for sub in (base, base / "data", base / "outputs"):
+                p = sub / nm
+                if p.exists() and p.is_file() and not is_blocked_csv(p) and p not in all_csvs:
+                    all_csvs.append(p)
         try:
             for p in sorted(base.rglob("*.csv")):
-                if p.is_file() and p not in all_csvs:
+                if p.is_file() and not is_blocked_csv(p) and p not in all_csvs:
                     all_csvs.append(p)
         except Exception:
             continue
 
+    best_cand: Optional[Path] = None
+    best_feat_count = 0
     for cand in all_csvs:
         try:
             sample = pd.read_csv(cand, nrows=5)
             _, fcols = detect_signal_features(sample)
-            if len(fcols) > 0 and has_label_or_feature_columns(list(sample.columns)):
-                return cand
+            if len(fcols) >= 3 and has_label_column(list(sample.columns)):
+                if len(fcols) > best_feat_count:
+                    best_feat_count = len(fcols)
+                    best_cand = cand
         except Exception:
             continue
 
-    for cand in all_csvs:
-        try:
-            sample = pd.read_csv(cand, nrows=5)
-            _, fcols = detect_signal_features(sample)
-            if len(fcols) > 0:
-                return cand
-        except Exception:
-            continue
-
-    return None
+    return best_cand
 
 
 def standardize_within_session(df: pd.DataFrame, feature_cols: List[str]) -> pd.DataFrame:
@@ -365,6 +393,13 @@ def compute_signal_auc_loss(
     return pd.DataFrame(rows)
 
 
+def infer_signal_label(col_name: str, signal_groups: Dict[str, List[str]]) -> str:
+    for sig, cols in signal_groups.items():
+        if col_name in cols:
+            return sig
+    return "phys"
+
+
 def run_all_vs_all_pipeline(
     data_dir: Union[str, Path],
     out_dir: Union[str, Path],
@@ -376,27 +411,28 @@ def run_all_vs_all_pipeline(
     status_lines: List[str] = [
         f"data_dir={data_dir}",
         f"out_dir={out_dir}",
-        "mode=ALL_VS_ALL_PHYSIOLOGY_ONLY",
+        "mode=ALL_VS_ALL_PHYSIOLOGY_ONLY_LEAK_FREE",
     ]
 
     try:
         csv_path = discover_input_csv(data_dir, out_dir, Path(explicit_csv) if explicit_csv else None)
         if csv_path is None:
-            found_csvs = [
+            seen_csvs = [
                 str(p)
-                for base in (data_dir, Path(__file__).resolve().parent, out_dir)
+                for base in (Path(__file__).resolve().parent, data_dir, out_dir)
                 if base.exists()
                 for p in base.rglob("*.csv")
             ]
             msg = (
-                "No CSV with usable columns was found in "
-                f"`{data_dir}`, `{Path(__file__).resolve().parent}`, or `{out_dir}`. "
-                f"CSV files seen: {found_csvs[:15]}"
+                "No real physiological feature CSV (with >= 3 EEG/ECG/GSR/Resp feature columns) was found. "
+                "`labels_train.csv` was intentionally blocked to prevent `end_marker` data leakage. "
+                "Commit `all_features.csv` (or `features.csv`) into your GitHub repository root or `data/` folder. "
+                f"CSVs currently visible: {seen_csvs[:15]}"
             )
-            status_lines.append("status=NO_CSV_FOUND")
+            status_lines.append("status=NO_REAL_PHYSIOLOGY_CSV_FOUND")
             status_lines.append(f"detail={msg}")
             (out_dir / "all_vs_all_report.md").write_text(f"# All-vs-All Run Notice\n\n{msg}\n", encoding="utf-8")
-            pd.DataFrame([{"status": "no_csv_found", "detail": msg}]).to_csv(
+            pd.DataFrame([{"status": "no_real_physiology_csv_found", "detail": msg}]).to_csv(
                 out_dir / "all_vs_all_model_comparison.csv", index=False
             )
             (out_dir / "habs_run_status.txt").write_text("\n".join(status_lines) + "\n", encoding="utf-8")
@@ -415,8 +451,8 @@ def run_all_vs_all_pipeline(
         df = df[~df["emotion_all_vs_all"].isin(NON_EMOTION_LABELS)].reset_index(drop=True)
 
         signal_groups, feature_cols = detect_signal_features(df)
-        if not feature_cols:
-            raise ValueError("No physiological signal features found in CSV.")
+        if len(feature_cols) < 3:
+            raise ValueError(f"Expected >= 3 physiological columns, found only {len(feature_cols)}: {feature_cols}")
 
         valid_flags = [f"{s}_valid" for s in SIGNALS if f"{s}_valid" in df.columns]
         if valid_flags:
@@ -551,13 +587,13 @@ def run_all_vs_all_pipeline(
 
         top_feat_df = pd.DataFrame({
             "Feature": feature_cols,
-            "Signal": [c.split("_", 1)[0].lower() if c.split("_", 1)[0].lower() in SIGNALS else "phys" for c in feature_cols],
+            "Signal": [infer_signal_label(c, signal_groups) for c in feature_cols],
             "RF_Importance": np.round(rf.feature_importances_, 5),
         }).sort_values("RF_Importance", ascending=False).reset_index(drop=True)
         top_feat_df.to_csv(out_dir / "all_vs_all_top_features.csv", index=False)
 
         report_md = (
-            "# All-vs-All Physiological Emotion Detection Report\n\n"
+            "# All-vs-All Physiological Emotion Detection Report (Leak-Free)\n\n"
             f"- Source CSV: `{csv_path.name}`\n"
             f"- Emotions Evaluated (`{n_classes}` classes, All-vs-All): `{', '.join(emotions)}`\n"
             f"- Physiological Features (`{len(feature_cols)}`): "
@@ -597,7 +633,7 @@ def process(data_dir: Union[str, Path], out_dir: Union[str, Path]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="All-vs-All Physiological Emotion Detector")
+    parser = argparse.ArgumentParser(description="Leak-Free All-vs-All Physiological Emotion Detector")
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("GUILT_DATA_DIR", "./data")))
     parser.add_argument("--out", type=Path, default=Path(os.environ.get("GUILT_OUT_DIR", "./out")))
     parser.add_argument("--csv", type=Path, default=None)
