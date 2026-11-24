@@ -1,28 +1,8 @@
 """
-All-vs-All Physiological Emotion Detector (`all_vs_all_phys_detector.py`)
+All-vs-All Physiological Emotion Detector (`process.py`)
 
 Exposes `process(data_dir, out_dir)` for HABS / Azure (`from process import process`)
-and supports CLI runs (`python all_vs_all_phys_detector.py --data ./data --out ./out`).
-
-Designed around the guilt-vs-rest notebook methodology (`6. The guilt detector`):
-  1. Uses ONLY physiological signal features (`eeg_*`, `ecg_*`, `gsr_*`, `resp_*` plus
-     equivalents if present) — zero context or self-report rating tags at prediction time.
-  2. Standardizes each feature within each session (`[participant_id, day]`, falling back
-     to `participant_id` when `day` is absent) using mean and std without labels, setting
-     invalid/missing features to `0.0` (the session mean), and filtering out non-emotion
-     markers such as `testsubject`.
-  3. Evaluates **all-vs-all** multiclass emotion classification across all emotions present:
-       - `RandomForestClassifier` (300 trees, `min_samples_leaf=5`, `class_weight="balanced"`)
-       - `LogisticRegression` (`C=0.1`, `class_weight="balanced"`)
-       - `HistGradientBoostingClassifier` (GBDT)
-       - `PhysAllVsAllNet` (PyTorch neural network)
-       - `AllVsAllEnsemble` (blended probabilities across models)
-  4. Computes full all-vs-all metrics on held-out unseen participants:
-       - Multiclass Macro ROC-AUC (OvR), Weighted ROC-AUC, Balanced Accuracy, Macro F1, Top-3 Accuracy
-       - Per-emotion One-vs-Rest AUC, predicted vs. actual emotion shares, a full
-         **Pairwise All-vs-All AUC Matrix** (`all_vs_all_pairwise_auc.csv`), and a full
-         **All-vs-All Confusion Matrix** (`all_vs_all_confusion_matrix.csv`).
-       - Signal-group permutation importance (EEG, ECG, GSR, Resp) measured by Macro AUC lost.
+and also runs standalone from the command line (`python process.py --data ./data --out ./out`).
 """
 
 from __future__ import annotations
@@ -48,6 +28,16 @@ warnings.filterwarnings("ignore")
 
 SIGNALS = ("eeg", "ecg", "gsr", "resp")
 NON_EMOTION_LABELS = {"", "nan", "none", "unknown", "testsubject", "test_subject", "test"}
+
+EXCLUDED_COLS = {
+    "participant_id", "day", "start_marker", "split", "video", "video_theme",
+    "default_emotion", "default_emotion_label", "final_emotion_label",
+    "reported_emotion", "reported_emotion_1", "reported_emotion_2", "reported_emotion_3",
+    "guilt_video", "guilt_reported", "guilt_rank", "design",
+    "rating_valence", "rating_arousal", "rating_dominance",
+    "eeg_valid", "gsr_valid", "ecg_valid", "resp_valid",
+    "status", "detail",
+}
 
 
 def as_bool(s: pd.Series) -> pd.Series:
@@ -80,75 +70,97 @@ def format_markdown_table(df: pd.DataFrame) -> str:
 
 def detect_signal_features(df: pd.DataFrame) -> Tuple[Dict[str, List[str]], List[str]]:
     """
-    Maps physiological columns to `eeg`, `ecg`, `gsr`, and `resp`.
-    Supports standard `eeg_*` / `ecg_*` / `gsr_*` / `resp_*` (excluding `*_valid`)
-    as well as team-prefixed columns (`gift.*`, `camille.*`, `alina.*`, `xm.*`).
+    Detects physiological columns grouped by `eeg`, `ecg`, `gsr`, and `resp`.
+    If no explicit signal prefixes match, falls back to numeric non-metadata feature columns.
     """
-    excluded = {
-        "participant_id", "day", "start_marker", "split", "video", "video_theme",
-        "default_emotion", "default_emotion_label", "final_emotion_label",
-        "guilt_video", "guilt_reported", "guilt_rank", "design",
-        "rating_valence", "rating_arousal", "rating_dominance",
-        "eeg_valid", "gsr_valid", "ecg_valid", "resp_valid",
-    }
     groups: Dict[str, List[str]] = {s: [] for s in SIGNALS}
     for c in df.columns:
-        if c in excluded or c.endswith("_valid"):
+        if c in EXCLUDED_COLS or c.endswith("_valid") or c.startswith("reported_emotion"):
             continue
         cl = c.lower()
         if cl.startswith("eeg_") or any(cl.startswith(p) for p in ("gift.eeg_", "camille.eeg_", "alina.eeg_", "xm.eeg_")):
             groups["eeg"].append(c)
-        elif cl.startswith(("ecg_", "hr_")) or any(cl.startswith(p) for p in ("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_")) or cl == "alina.rmssd_ms":
+        elif cl.startswith(("ecg_", "hr_", "rmssd")) or any(cl.startswith(p) for p in ("alina.ecg_", "alina.hr_", "xm.ecg_", "gift.ecg_")) or "rmssd" in cl:
             groups["ecg"].append(c)
-        elif cl.startswith("gsr_") or cl == "gsr" or any(cl.startswith(p) for p in ("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_")):
+        elif cl.startswith(("gsr_", "scr_")) or cl in ("gsr", "scr") or any(cl.startswith(p) for p in ("gift.gsr_", "alina.gsr_", "alina.scr_", "xm.gsr_")):
             groups["gsr"].append(c)
         elif cl.startswith("resp_") or any(cl.startswith(p) for p in ("xm.resp_", "alina.resp_", "gift.resp_")):
             groups["resp"].append(c)
 
     ordered = [c for s in SIGNALS for c in groups[s]]
-    return groups, ordered
+    if ordered:
+        return groups, ordered
+
+    fallback_cols: List[str] = []
+    for c in df.columns:
+        if c in EXCLUDED_COLS or c.endswith("_valid") or c.startswith("reported_emotion"):
+            continue
+        if pd.api.types.is_numeric_dtype(df[c]):
+            fallback_cols.append(c)
+    if fallback_cols:
+        groups["eeg"] = fallback_cols
+    return groups, fallback_cols
+
+
+def has_label_or_feature_columns(cols: List[str]) -> bool:
+    col_set = {c.lower() for c in cols}
+    label_candidates = {
+        "final_emotion_label", "reported_emotion_1", "reported_emotion",
+        "default_emotion", "default_emotion_label", "guilt_reported",
+    }
+    return bool(col_set & label_candidates)
 
 
 def discover_input_csv(data_dir: Path, out_dir: Path, explicit_csv: Optional[Path] = None) -> Optional[Path]:
+    """Searches recursively across data_dir, script dir, out_dir, and cwd for usable CSVs."""
     preferred = [
         "features.csv",
         "all_features_with_relevant_tags.csv",
         "all_features.csv",
         "all_features_full_tagged.csv",
         "features_of_interest_trials_final.csv",
+        "labels_train.csv",
     ]
     script_dir = Path(__file__).resolve().parent
-    roots = [
-        data_dir,
-        data_dir / "outputs",
-        script_dir,
-        script_dir.parent / "outputs",
-        Path("."),
-        Path("./outputs"),
-        out_dir,
-    ]
-    candidates: List[Path] = []
-    if explicit_csv is not None and Path(explicit_csv).exists():
-        candidates.append(Path(explicit_csv))
-    for r in roots:
-        if not r.exists():
-            continue
-        for nm in preferred:
-            p = r / nm
-            if p.exists() and p.is_file() and p not in candidates:
-                candidates.append(p)
-        for p in sorted(r.glob("*.csv")):
-            if p.is_file() and p not in candidates and any(k in p.name.lower() for k in ("feature", "phys", "trial")):
-                candidates.append(p)
+    search_dirs: List[Path] = []
+    for d in (data_dir, script_dir, out_dir, Path(".")):
+        if d.exists() and d not in search_dirs:
+            search_dirs.append(d)
 
-    for cand in candidates:
+    all_csvs: List[Path] = []
+    if explicit_csv is not None and Path(explicit_csv).exists():
+        all_csvs.append(Path(explicit_csv))
+
+    for base in search_dirs:
+        for nm in preferred:
+            p = base / nm
+            if p.exists() and p.is_file() and p not in all_csvs:
+                all_csvs.append(p)
         try:
-            hdr = pd.read_csv(cand, nrows=2)
-            groups, cols = detect_signal_features(hdr)
-            if len(cols) > 0:
+            for p in sorted(base.rglob("*.csv")):
+                if p.is_file() and p not in all_csvs:
+                    all_csvs.append(p)
+        except Exception:
+            continue
+
+    for cand in all_csvs:
+        try:
+            sample = pd.read_csv(cand, nrows=5)
+            _, fcols = detect_signal_features(sample)
+            if len(fcols) > 0 and has_label_or_feature_columns(list(sample.columns)):
                 return cand
         except Exception:
             continue
+
+    for cand in all_csvs:
+        try:
+            sample = pd.read_csv(cand, nrows=5)
+            _, fcols = detect_signal_features(sample)
+            if len(fcols) > 0:
+                return cand
+        except Exception:
+            continue
+
     return None
 
 
@@ -168,15 +180,19 @@ def standardize_within_session(df: pd.DataFrame, feature_cols: List[str]) -> pd.
 
 
 def extract_emotion_column(df: pd.DataFrame) -> pd.Series:
-    """Extracts primary emotion label from `final_emotion_label`, `reported_emotion_1`, or `default_emotion`."""
+    """Extracts emotion label for all-vs-all evaluation."""
     if "final_emotion_label" in df.columns:
         s = df["final_emotion_label"].fillna("").astype(str).str.strip().str.lower()
         if (s != "").any():
             return s
     for cand in ("reported_emotion_1", "reported_emotion", "default_emotion", "default_emotion_label"):
         if cand in df.columns:
-            return df[cand].fillna("").astype(str).str.strip().str.lower()
-    raise ValueError("No emotion label column found (`final_emotion_label`, `reported_emotion_1`, or `default_emotion`).")
+            s = df[cand].fillna("").astype(str).str.strip().str.lower()
+            if (s != "").any():
+                return s
+    if "guilt_reported" in df.columns:
+        return pd.Series(np.where(as_bool(df["guilt_reported"]), "guilt", "other_emotion"), index=df.index)
+    raise ValueError("No emotion or guilt label column found in CSV.")
 
 
 def align_proba(probs: np.ndarray, classes: np.ndarray, n_classes: int) -> np.ndarray:
@@ -318,12 +334,16 @@ def compute_signal_auc_loss(
 ) -> pd.DataFrame:
     """Measures Macro ROC-AUC lost on held-out test trials when each signal group is shuffled."""
     rng = np.random.default_rng(seed)
-    base_auc = float(roc_auc_score(y_te, proba_base, multi_class="ovr", average="macro"))
+    try:
+        base_auc = float(roc_auc_score(y_te, proba_base, multi_class="ovr", average="macro"))
+    except Exception:
+        base_auc = np.nan
+
     rows = []
     for sig in SIGNALS:
         idx = [feature_cols.index(c) for c in signal_groups.get(sig, []) if c in feature_cols]
-        if not idx:
-            rows.append({"Signal": sig, "Features": 0, "Mean_Macro_AUC_Lost": np.nan, "Std_Macro_AUC_Lost": np.nan})
+        if not idx or np.isnan(base_auc):
+            rows.append({"Signal": sig, "Features": len(idx), "Mean_Macro_AUC_Lost": np.nan, "Std_Macro_AUC_Lost": np.nan})
             continue
         losses = []
         for _ in range(n_repeats):
@@ -362,10 +382,21 @@ def run_all_vs_all_pipeline(
     try:
         csv_path = discover_input_csv(data_dir, out_dir, Path(explicit_csv) if explicit_csv else None)
         if csv_path is None:
-            msg = f"No physiological feature CSV found in `{data_dir}`, `{Path(__file__).resolve().parent}`, or `{out_dir}`."
-            status_lines.append("status=NO_PHYSIOLOGY_CSV_FOUND")
+            found_csvs = [
+                str(p)
+                for base in (data_dir, Path(__file__).resolve().parent, out_dir)
+                if base.exists()
+                for p in base.rglob("*.csv")
+            ]
+            msg = (
+                "No CSV with usable columns was found in "
+                f"`{data_dir}`, `{Path(__file__).resolve().parent}`, or `{out_dir}`. "
+                f"CSV files seen: {found_csvs[:15]}"
+            )
+            status_lines.append("status=NO_CSV_FOUND")
+            status_lines.append(f"detail={msg}")
             (out_dir / "all_vs_all_report.md").write_text(f"# All-vs-All Run Notice\n\n{msg}\n", encoding="utf-8")
-            pd.DataFrame([{"status": "no_physiology_csv_found", "detail": msg}]).to_csv(
+            pd.DataFrame([{"status": "no_csv_found", "detail": msg}]).to_csv(
                 out_dir / "all_vs_all_model_comparison.csv", index=False
             )
             (out_dir / "habs_run_status.txt").write_text("\n".join(status_lines) + "\n", encoding="utf-8")
@@ -396,7 +427,6 @@ def run_all_vs_all_pipeline(
             any_valid = df[feature_cols].notna().any(axis=1)
         df = df[any_valid].reset_index(drop=True)
 
-        # Participant-grouped train / validation / test split (unseen participants in test)
         existing_splits = set(df["split"].dropna().astype(str).str.strip().str.lower()) if "split" in df.columns else set()
         if not {"train", "test"}.issubset(existing_splits):
             if df["participant_id"].nunique() >= 3:
@@ -437,27 +467,19 @@ def run_all_vs_all_pipeline(
         X_va, y_va = X_all[va_m], y_all[va_m]
         X_te, y_te = X_all[te_m], y_all[te_m]
 
-        # 1. Random Forest (300 trees, min_samples_leaf=5, balanced)
         rf = RandomForestClassifier(
             n_estimators=300, min_samples_leaf=5, class_weight="balanced", n_jobs=-1, random_state=0
         ).fit(X_tr, y_tr)
-        p_rf_va = align_proba(rf.predict_proba(X_va), rf.classes_, n_classes)
         p_rf_te = align_proba(rf.predict_proba(X_te), rf.classes_, n_classes)
 
-        # 2. Regularized Logistic Regression (C=0.1, balanced)
         lr = LogisticRegression(C=0.1, class_weight="balanced", max_iter=5000).fit(X_tr, y_tr)
-        p_lr_va = align_proba(lr.predict_proba(X_va), lr.classes_, n_classes)
         p_lr_te = align_proba(lr.predict_proba(X_te), lr.classes_, n_classes)
 
-        # 3. HistGradientBoosting (GBDT)
         gbdt = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=4, random_state=0).fit(X_tr, y_tr)
-        p_gbdt_va = align_proba(gbdt.predict_proba(X_va), gbdt.classes_, n_classes)
         p_gbdt_te = align_proba(gbdt.predict_proba(X_te), gbdt.classes_, n_classes)
 
-        # 4. PyTorch Neural Network (PhysAllVsAllNet)
-        p_nn_va, p_nn_te = fit_neural_all_vs_all(X_tr, y_tr, X_va, y_va, X_te, n_classes=n_classes, seed=0)
+        _, p_nn_te = fit_neural_all_vs_all(X_tr, y_tr, X_va, y_va, X_te, n_classes=n_classes, seed=0)
 
-        # 5. All-vs-All Blend Ensemble
         p_ens_te = 0.30 * p_rf_te + 0.25 * p_lr_te + 0.25 * p_gbdt_te + 0.20 * p_nn_te
 
         model_outputs = {
@@ -494,7 +516,6 @@ def run_all_vs_all_pipeline(
         comp_df = pd.DataFrame(comp_rows)
         comp_df.to_csv(out_dir / "all_vs_all_model_comparison.csv", index=False)
 
-        # Per-emotion One-vs-Rest report on held-out test trials
         pred_ens_te = p_ens_te.argmax(axis=1)
         per_emo_rows = []
         for idx_e, emo in enumerate(emotions):
@@ -514,29 +535,20 @@ def run_all_vs_all_pipeline(
         per_emo_df = pd.DataFrame(per_emo_rows).sort_values("OneVsRest_AUC", ascending=False, na_position="last").reset_index(drop=True)
         per_emo_df.to_csv(out_dir / "all_vs_all_per_emotion_auc.csv", index=False)
 
-        # Pairwise All-vs-All AUC matrix
         pair_df = compute_pairwise_all_vs_all(y_te, p_ens_te, emotions)
         pair_df.to_csv(out_dir / "all_vs_all_pairwise_auc.csv")
 
-        # Full All-vs-All confusion matrix (rows = actual, cols = predicted)
         cm = confusion_matrix(y_te, pred_ens_te, labels=np.arange(n_classes))
         cm_df = pd.DataFrame(cm, index=[f"actual_{e}" for e in emotions], columns=[f"pred_{e}" for e in emotions])
         cm_df.to_csv(out_dir / "all_vs_all_confusion_matrix.csv")
 
-        # Signal group permutation importance (using RandomForest on test split)
         sig_df = compute_signal_auc_loss(
-            X_te,
-            y_te,
-            p_rf_te,
-            feature_cols,
-            signal_groups,
+            X_te, y_te, p_rf_te, feature_cols, signal_groups,
             predict_fn=lambda arr: align_proba(rf.predict_proba(arr), rf.classes_, n_classes),
-            seed=0,
-            n_repeats=10,
+            seed=0, n_repeats=10,
         )
         sig_df.to_csv(out_dir / "all_vs_all_signal_importance.csv", index=False)
 
-        # Top individual physiological features from Random Forest
         top_feat_df = pd.DataFrame({
             "Feature": feature_cols,
             "Signal": [c.split("_", 1)[0].lower() if c.split("_", 1)[0].lower() in SIGNALS else "phys" for c in feature_cols],
