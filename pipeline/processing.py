@@ -23,6 +23,7 @@ Sections:
 6. Skin conductance (GSR)
 7. Respiration
 8. Whole session: process, save, reload, combine
+9. Plotting style (shared by the notebooks)
 """
 
 import json
@@ -540,3 +541,17 @@ def combine_trials(processed_dir, splits):
     combined = combined.merge(info, on=["participant_id", "day"], how="left", validate="many_to_one")
     first = ["participant_id", "day", "start_marker", "split", "cohort", "design"]
     return combined[first + [c for c in combined.columns if c not in first]]
+
+
+
+# =====================================================================================================================
+# 9. Plotting style (shared by the notebooks)
+# =====================================================================================================================
+
+PLOT_STYLE = {
+    # Light, recessive axes and grid so that the data stands out
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.color": "#e4e3df", "grid.linewidth": 0.6,
+    "axes.edgecolor": "#8a8984", "axes.labelcolor": "#52514e",
+    "xtick.color": "#52514e", "ytick.color": "#52514e",
+}
