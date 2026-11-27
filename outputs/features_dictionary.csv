@@ -1,0 +1,59 @@
+column,unit,definition,justification
+participant_id,-,Participant identifier.,Key.
+day,-,Recording day (session) of the participant.,Key.
+start_marker,-,Code of the marker at the start of the video; identifies the trial within the session.,Key.
+split,-,"train, validation or test, by participant (outputs/splits.csv, notebook 00).",Evaluation.
+cohort,-,Recording cohort of the session.,Context.
+design,-,Order in which the videos were presented in the session (see notebook 00).,Context.
+media_file,-,"Video shown, from the session metadata.",Context.
+default_emotion,-,Emotion the video was chosen to elicit (labels_train.csv).,Annotation.
+expected_emotion,-,Emotion expected for the video (labels_train.csv).,Annotation.
+reported_emotion_1,-,"Emotion reported by the participant, first rank.",Annotation.
+reported_emotion_2,-,"Emotion reported by the participant, second rank.",Annotation.
+reported_emotion_3,-,"Emotion reported by the participant, third rank.",Annotation.
+guilt_video,True / False,The video was chosen to elicit guilt.,Annotation.
+guilt_reported,True / False,"The participant reported guilt, at any rank.",Target: felt guilt.
+guilt_rank,1 to 3,Rank at which guilt was reported; missing if not reported.,Annotation.
+valence,rating,Participant's rating of the valence of the video (labels_train.csv).,Annotation.
+arousal,rating,Participant's rating of the arousal of the video (labels_train.csv).,Annotation.
+dominance,rating,Participant's rating of dominance (labels_train.csv).,Annotation.
+flagged_outliers,-,Outlier flag set by the organisers in labels_train.csv.,Annotation.
+short_video,True / False,The video lasted less than 10 s; no feature is computed.,Quality control.
+eeg_valid,True / False,EEG usable: full-length video and no large artefact (variance z <= 3).,Quality control.
+ecg_valid,True / False,ECG usable: full-length video and >= 80% valid heart rate over 0-10 s.,Quality control.
+gsr_valid,True / False,"Skin conductance usable: full-length video, signal present, not stuck at the 1-µS floor.",Quality control.
+resp_valid,True / False,Respiration usable: full-length video and -5 to +12 s inside the recording.,Quality control.
+eeg_total_power_frontal,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz over 0-10 s, mean spectrum of the frontal electrodes (frontal).","Overall signal level, kept apart from the composition of the spectrum."
+eeg_total_power_central,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz over 0-10 s, mean spectrum of the central electrodes (central).","Overall signal level, kept apart from the composition of the spectrum."
+eeg_total_power_posterior,log10 µV²,"Log10 of the EEG power between 1 and 30 Hz over 0-10 s, mean spectrum of the posterior electrodes (parietal + occipital).","Overall signal level, kept apart from the composition of the spectrum."
+eeg_rel_delta_frontal,log10 ratio,"Log10 of the share of the 1-30 Hz power in the delta band (1-4 Hz), frontal electrodes.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_delta_central,log10 ratio,"Log10 of the share of the 1-30 Hz power in the delta band (1-4 Hz), central electrodes.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_delta_posterior,log10 ratio,"Log10 of the share of the 1-30 Hz power in the delta band (1-4 Hz), posterior electrodes.","Composition of the spectrum, independent of the overall level; slow activity, linked to drowsiness; also sensitive to eye movements in the frontal region."
+eeg_rel_theta_frontal,log10 ratio,"Log10 of the share of the 1-30 Hz power in the theta band (4-8 Hz), frontal electrodes.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_theta_central,log10 ratio,"Log10 of the share of the 1-30 Hz power in the theta band (4-8 Hz), central electrodes.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_theta_posterior,log10 ratio,"Log10 of the share of the 1-30 Hz power in the theta band (4-8 Hz), posterior electrodes.","Composition of the spectrum, independent of the overall level; linked to attention, memory and emotional processing."
+eeg_rel_alpha_frontal,log10 ratio,"Log10 of the share of the 1-30 Hz power in the alpha band (8-13 Hz), frontal electrodes.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_alpha_central,log10 ratio,"Log10 of the share of the 1-30 Hz power in the alpha band (8-13 Hz), central electrodes.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_alpha_posterior,log10 ratio,"Log10 of the share of the 1-30 Hz power in the alpha band (8-13 Hz), posterior electrodes.","Composition of the spectrum, independent of the overall level; linked to relaxed wakefulness; decreases when the cortex is engaged."
+eeg_rel_beta_frontal,log10 ratio,"Log10 of the share of the 1-30 Hz power in the beta band (13-30 Hz), frontal electrodes.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_rel_beta_central,log10 ratio,"Log10 of the share of the 1-30 Hz power in the beta band (13-30 Hz), central electrodes.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_rel_beta_posterior,log10 ratio,"Log10 of the share of the 1-30 Hz power in the beta band (13-30 Hz), posterior electrodes.","Composition of the spectrum, independent of the overall level; linked to active processing and arousal."
+eeg_alpha_asymmetry,log10 ratio,"Log10 alpha power (8-13 Hz) at F4 minus log10 alpha power at F3, over 0-10 s.",Classic marker of approach versus withdrawal motivation.
+eeg_theta_fz,log10 µV²/Hz,"Log10 of the mean theta power (4-8 Hz) at Fz, over 0-10 s.","Frontal midline theta, associated with conflict monitoring and self-evaluation."
+ecg_hr_baseline_bpm,bpm,Mean heart rate over the baseline (-5 to 0 s).,State before the video; reference for the changes.
+ecg_hr_change_bpm,bpm,Mean heart rate over 0-10 s minus baseline.,Overall cardiac response to the video.
+ecg_hr_deceleration_bpm,bpm,Lowest heart rate over 0-6 s minus baseline (negative = slowing).,Orienting response to an emotional stimulus.
+ecg_ibi_baseline_ms,ms,Mean heart period (60000 / heart rate) over the baseline (-5 to 0 s).,Heart period version of the baseline heart rate; reference for the changes.
+ecg_ibi_change_ms,ms,Mean heart period over 0-10 s minus baseline (positive = slower heart).,Heart period version of the overall cardiac response.
+ecg_ibi_max_rise_ms,ms,Longest heart period over 0-6 s minus baseline (positive = slowing).,Heart period version of the orienting response (deceleration).
+ecg_rmssd_ms,ms,Root mean square of successive differences between beat intervals over 0-10 s (>= 5 intervals).,"Short-term vagal heart rate variability, involved in emotion regulation; noisy over 10 s."
+gsr_baseline_uS,µS,Mean skin conductance over the baseline (-5 to 0 s).,Tonic arousal before the video.
+gsr_change_uS,µS,Mean skin conductance over 1-12 s minus baseline.,Sustained sympathetic response.
+gsr_max_rise_uS,µS,Highest skin conductance over 1-12 s minus baseline.,Strength of the strongest response.
+gsr_scr_count,count,Number of skin conductance responses (phasic peaks >= 0.01 µS) over 1-12 s.,How often the participant reacted.
+gsr_scr_amp_sum_uS,µS,Sum of the amplitudes of these responses.,Number and size of the responses combined.
+gsr_slope_uS_per_s,µS/s,Slope of the least-squares line through the skin conductance over 1-12 s.,Rising or falling conductance through the video; most useful feature for fear vs neutral (notebook 05).
+resp_rate_bpm,breaths/min,60 / mean interval between breath peaks over 0-10 s (>= 2 breaths).,Breathing speeds up with arousal and anxiety.
+resp_amplitude_z,z,Standard deviation of the breathing signal (z-scored within the recording) over 0-10 s.,Depth of breathing.
+resp_amplitude_change_z,z,Amplitude over 0-10 s minus amplitude over the baseline.,Change in breathing depth caused by the video.
+resp_level_change_z,z,Mean breathing signal over 0-10 s minus its mean over the baseline.,"Shift of the chest position (breath holding, sighs); sign depends on the belt mounting."
